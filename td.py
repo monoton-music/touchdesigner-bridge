@@ -75,7 +75,7 @@ top, motion, compare and record save under the temp folder unless --file names a
 removed the next time a TD loads the bridge, once that TD has been gone for ten minutes.
 Every command except py takes --when 'EXPR' [--wait 60]: it runs in the first frame in which the Python expression is true,
   and is refused if that does not happen within --wait seconds. The expression sees the same names as py (op, absTime, ...).
-  Example: td.py top /project1/null_final --when 'absTime.seconds % 38 > 9' --max 0 --crop 800,400,320,180
+  Example: td.py top /project1/out_final --when 'absTime.seconds % 38 > 9' --max 0 --crop 800,400,320,180
 The folder can be changed with the TOUCHDESIGNER_BRIDGE_DIR environment variable.
 """
 import json

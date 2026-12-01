@@ -106,9 +106,9 @@ python3 td.py wire /project1/noise1 /project1/lv1
 python3 td.py build /project1 - <<'END'      # 複数の OP を一度に作成して接続します
 n noiseTOP seed=4
 lv levelTOP
-out nullTOP
+out_final outTOP
 n -> lv
-lv -> out
+lv -> out_final
 END
 python3 td.py write /project1/shader - < shader.glsl   # DAT のテキストを上書きします。シェーダーはコンパイルし、エラーがあれば出力します
 python3 td.py layout /project1               # OP を配線に沿って整列します

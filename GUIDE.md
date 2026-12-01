@@ -26,7 +26,7 @@ In a project someone has open, only inspect. Change things only when asked, or i
 
 Someone will open the network after you and change it by hand. This section is about what you build yourself.
 
-- Name each OP with its own word and what it is for: `noise_drift`, `blur_glow`, `null_final`. What leaves a COMP is an Out operator, not a Null named `out`. Do not rename what is already there unless asked. Not `noise1`, and not a bare `drift` or `out`: the name is read in expressions, lists and errors, where nothing else says what kind of node it is, and a Null named `out` reads as an Out operator. In a network that already has a naming style, follow that style.
+- Name each OP with its own word and what it is for: `noise_drift`, `blur_glow`, `out_final`. What leaves a COMP is an Out operator (`outTOP`, `outCHOP`, `outDAT`, `outPOP`), in `/project1` as in any other: the final picture of a project is an Out TOP, not a Null. Do not rename what is already there unless asked. Not `noise1`, and not a bare `drift` or `out`: the name is read in expressions, lists and errors, where nothing else says what kind of node it is, and a Null named `out` reads as an Out operator. In a network that already has a naming style, follow that style.
 - Say why it is there. In `build`, text after `#` on a line becomes the node's comment; `note PATH 'text'` sets it later.
 - Put the values worth changing on the parent COMP: `knob /project1 Speed=1.6@sim/inst.vec0valuey` adds a custom parameter on a Controls page and drives the target from it.
 - Give a stage its own COMP when it has more than a handful of nodes.
@@ -56,7 +56,7 @@ How much goes into operators and how much into a shader or a script decides who 
 
 Cooking
 
-- An OP cooks only when something asks for its output. With no viewer and no output, `cook` returns 0 and particles stay at 0. Open the viewer of the output TOP to run it: `td.py py 'op("/project1/null_final").openViewer()'`.
+- An OP cooks only when something asks for its output. With no viewer and no output, `cook` returns 0 and particles stay at 0. Open the viewer of the output TOP to run it: `td.py py 'op("/project1/out_final").openViewer()'`.
 - OPs made by `new` and `build` have their node viewer on, and each viewer costs cook time. Turn them off when the network gets heavy: `flag '/project1/*' viewer=0`.
 - OPs in the location open in the network editor cook for their viewers, so the result of `cook` changes with that location.
 - Delayed execution (`run(..., delayFrames=1)`) stops while the timeline is paused unless it is given `delayRef=op.TDResources`.
@@ -101,7 +101,7 @@ POPs and instancing
 - For detail, cut a region instead of saving the frame larger: `top PATH --max 0 --crop 800,400,320,180` (x, y, width, height from the top left) saves every pixel of it. `pix` gives the colour of one point.
 - `look PATH` describes the picture in numbers: tonal percentiles, the share that is black, mid, bright or clipped, hues, brightness by thirds, invalid values. Use it to check a claim such as "the mid-tones are lifted" before spending an image on it.
 - `compare TOP TARGET par=value` (or `--swap 'OLD' --with 'NEW'` for the text of a DAT) answers "did this change do anything, and where". It reads the TOP, makes the change, reads again in the same frame and puts the change back. In a moving scene, two pictures taken at different times cannot answer that. `NO VISIBLE DIFFERENCE` means the change does not reach that TOP.
-- A still shows the frame in which it was taken. `--when 'EXPR'` holds a command inside TD and runs it in the first frame in which the Python expression is true: `top /project1/null_final --when 'absTime.seconds % 38 > 9'`. A `sleep` in the shell misses the moment by a round trip or more. If the expression is still false after `--wait` seconds (60 by default) the command is refused. Every command except `py` takes it.
+- A still shows the frame in which it was taken. `--when 'EXPR'` holds a command inside TD and runs it in the first frame in which the Python expression is true: `top /project1/out_final --when 'absTime.seconds % 38 > 9'`. A `sleep` in the shell misses the moment by a round trip or more. If the expression is still false after `--wait` seconds (60 by default) the command is refused. Every command except `py` takes it.
 - `wait --when 'EXPR'` only waits. Use it to hold a shell script until the project reaches a state.
 - Several commands started in the background with the same `--when` all run in the same frame. That captures every stage of a chain at one moment.
 - With the working colour space at pass-through (the default), TOP values are stored and shown as they are. To work in linear light, keep the chain in a float format (`rgba16float`), do blurs, glow and lens effects there, and convert to display values once, in the last shader.
@@ -116,7 +116,7 @@ POPs and instancing
 
 ```bash
 Q="op('/project1/cam').worldTransform.getInverse() * tdu.Position(*op('/project1/geo/out1').points('P')[9])"
-python3 td.py motion /project1/null_final --every 4 --size 240 \
+python3 td.py motion /project1/out_final --every 4 --size 240 \
   --follow "(lambda q: (960 - 1144.1 * q.x / q.z, 540 + 1144.1 * q.y / q.z))($Q)" \
   --when "(lambda q: q.z < 0 and abs(q.x / q.z) < 0.5 and abs(q.y / q.z) < 0.25)($Q)"
 ```

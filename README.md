@@ -106,9 +106,9 @@ python3 td.py wire /project1/noise1 /project1/lv1
 python3 td.py build /project1 - <<'END'      # create and wire several at once
 n noiseTOP seed=4
 lv levelTOP
-out nullTOP
+out_final outTOP
 n -> lv
-lv -> out
+lv -> out_final
 END
 python3 td.py write /project1/shader - < shader.glsl   # replace the text of a DAT; a shader is compiled and its errors returned
 python3 td.py layout /project1               # arrange the OPs along the wiring
