@@ -284,6 +284,38 @@ def commands():
     ok('rm', comp, yes=True)
 
 
+def as_script(comp, spec):
+    """The same network as a build spec, made the way an agent writes it in a py script: create, then connect."""
+    lines = ["p = op(%r)" % comp, "o = {}"]
+    for ln in spec.splitlines():
+        if '->' in ln:
+            a, b = [s.strip() for s in ln.split('->')]
+            b, _, i = b.partition('[')
+            lines.append("o[%r].inputConnectors[%d].connect(o[%r])" % (b, int(i.rstrip(']') or 0), a))
+        elif ln.strip():
+            name, kind = ln.split()[:2]
+            lines.append("o[%r] = p.create(%s, %r)" % (name, kind, name))
+    return '\n'.join(lines) + '\n'
+
+
+def scripts(seeds):
+    """A network made by a py script, whose create() puts every OP on one spot, comes out arranged."""
+    for seed in range(seeds):
+        comp = ROOT + '/script%d' % seed
+        ok('new', ROOT, 'baseCOMP', comp.rsplit('/', 1)[1])
+        spec, _ = random_spec(random.Random(seed), 12)
+        out = td.send(D, '.py', as_script(comp, spec), 60)
+        check('script %d: runs' % seed, out is not None and out['ok'], str(out)[:200])
+        check('script %d: says it arranged them' % seed, 'the script made in %s' % comp in (out or {}).get('stdout', ''), str(out)[:200])
+        before = geometry('script %d' % seed, comp)
+        spec, _ = random_spec(random.Random(seed + 100), 3, prefix='m')
+        out = td.send(D, '.py', as_script(comp, spec + 'add_grade levelTOP\nn11 -> add_grade\n'), 60)
+        after = geometry('script add %d' % seed, comp)
+        check('script add %d: nothing that was there moved' % seed,
+              all(after[k][:2] == before[k][:2] for k in before), str(out)[:200])
+        ok('rm', comp, yes=True)
+
+
 def main():
     if D is None:
         raise SystemExit(WHY)
@@ -291,7 +323,7 @@ def main():
     if not cmd('ls', ROOT)['ok']:
         ok('new', '/', 'baseCOMP', ROOT[1:])
     try:
-        for part in (commands, boxes, lambda: random_networks(seeds)):
+        for part in (commands, boxes, lambda: scripts(seeds), lambda: random_networks(seeds)):
             try:
                 part()
             except AssertionError as e:

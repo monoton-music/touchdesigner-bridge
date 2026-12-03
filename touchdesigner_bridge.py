@@ -2520,6 +2520,32 @@ def _start(name):
         _reply(rid, t0, buf, error=traceback.format_exc(limit=4))
 
 
+def _arrange_made(before):
+    """After a py script: the OPs it made, which create() leaves on one spot, are arranged as build arranges
+    what it makes. A COMP that holds only what the script made is laid out along its wiring; otherwise the new
+    OPs go beside what they are wired to and nothing that was there moves. OPs the script made in a COMP where
+    none of them covers another were placed by the script and stay where they are. Returns what to say."""
+    made = [o for o in op('/').findChildren() if o.id not in before]
+    by = {}
+    for o in made:
+        if getattr(o, 'dock', None) is None and o.OPType != 'annotateCOMP':
+            p = _up(o)
+            by.setdefault(p.path, (p, []))[1].append(o)
+    out = []
+    for p, ops in by.values():
+        names = set(o.name for o in ops)
+        if [h for h in _overlaps(p) if h[0] in names or h[1] in names]:
+            if len(_kids(p)) == len(ops):
+                _layout(ops)
+                said = ''
+            else:
+                said = _beside(p, ops) + _backward(ops)
+            out.append('note  %d OPs the script made in %s lay on top of one another or of others and were arranged '
+                       'along the wiring%s' % (len(ops), p.path, said))
+        _claim(ops)
+    return '\n'.join(out)
+
+
 def _run_script(src, name, ns):
     """Run a script as one undo step. If it raises part-way, what it had already changed is undone,
     so a failed script leaves the project as it was. Only steps this script added to the undo history are
@@ -2531,8 +2557,18 @@ def _run_script(src, name, ns):
         undo = None
     if undo is not None:
         undo.startBlock('touchdesigner-bridge py')
+    # Only a script that may make OPs pays for listing the project before and after.
+    makes = re.search(r'\.(create|copy|copyOPs)\s*\(', src)
+    ids = set(o.id for o in op('/').findChildren()) if makes else None
     try:
         exec(compile(src, name, 'exec'), ns)
+        if makes:
+            try:
+                said = _arrange_made(ids)
+            except Exception:
+                said = 'note  the OPs the script made could not be arranged: ' + traceback.format_exc(limit=1).strip().splitlines()[-1]
+            if said:
+                print(said)
     except Exception:
         if undo is not None:
             try:

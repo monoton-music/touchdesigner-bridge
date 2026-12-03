@@ -15,6 +15,7 @@ What no command does, do with `py`.
 - `td.py py 'result = ...'` runs Python inside TD and prints `result`. A longer script goes in through standard input: `td.py py - < script.py`.
 - The script sees what the textport sees (`op`, `root`, `absTime`, `project`, `tdu`).
 - Paths on the command line are converted for TD. Paths written inside a script are not: under WSL, write them as TD sees them (`D:/work/file.glsl`).
+- OPs a script makes with `create()` all start on one spot. After the script, those that lie on another are arranged as `build` arranges what it makes, and the reply says so. Wire them in the script, so they are arranged along the wiring.
 - `py` does not take `--when`. Put `td.py wait --when 'EXPR'` before it.
 - A wrong path or parameter name is answered with the near names that exist. Read the reply before retrying.
 - Commands add a `note` line when what they just did has a known catch: a type made by `new` or `build` that needs a setting, a picture from `top` that is black, white all over or holds invalid values. The note is advice at the moment it applies, so it is not repeated in this guide.

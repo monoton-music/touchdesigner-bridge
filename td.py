@@ -67,6 +67,7 @@ Change (each one is a single undo step)
   td.py undo
 
   td.py py 'CODE' | py --f FILE | py -   Any Python. Returns result and whatever it prints
+                                       OPs it makes that lie on another are arranged afterwards, as build arranges them
 
 The last name in PATH may use * ? (par, set, flag, rm). Example: td.py par '/project1/noise*' seed
 With several TDs open, choose one with --to (part of the .toe name, or the pid) or the TOUCHDESIGNER_BRIDGE_TO environment variable.

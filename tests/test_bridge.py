@@ -1120,6 +1120,45 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(out['ok'])
         self.assertIn('ZeroDivisionError', out['error'])
 
+    def test_py_arranges_the_ops_a_script_left_on_one_spot(self):
+        # A complex request is often built by a script, and create() puts every OP at the same spot.
+        script = ("p = op('/').create(baseCOMP, 'c')\n"
+                  "a = p.create(noiseTOP, 'a'); b = p.create(levelTOP, 'b'); c = p.create(nullTOP, 'c_out')\n"
+                  "for x, y in ((a, b), (b, c)):\n"
+                  "    y.inputConnectors[0].connect(x.outputConnectors[0])\n"
+                  "result = 1\n")
+        out = td.send(self.qdir(), '.py', script, 5)
+        self.assertTrue(out['ok'], out.get('error'))
+        self.assertIn('3 OPs the script made in /c', out['stdout'])
+        self.assertEqual(self.ok('overlaps', '/c'), 'no overlapping OPs in 1 COMPs')
+        op = self.w.globals['op']
+        self.assertLess(op('/c/a').nodeX, op('/c/b').nodeX)
+        self.assertLess(op('/c/b').nodeX, op('/c/c_out').nodeX)
+        # What the script made counts as placed by td.py, so layout takes it without --yes.
+        self.assertEqual(self.ok('layout', '/c'), 'arranged 3 OPs in /c')
+        # Added to it later by another script, the new OP goes beside what feeds it and nothing else moves.
+        at = dict((n, (op('/c/' + n).nodeX, op('/c/' + n).nodeY)) for n in ('a', 'b', 'c_out'))
+        out = td.send(self.qdir(), '.py', "p = op('/c'); g = p.create(levelTOP, 'g')\n"
+                                         "g.inputConnectors[0].connect(op('/c/c_out').outputConnectors[0])\n", 5)
+        self.assertIn('1 OPs the script made in /c', out['stdout'])
+        self.assertEqual(at, dict((n, (op('/c/' + n).nodeX, op('/c/' + n).nodeY)) for n in ('a', 'b', 'c_out')))
+        self.assertLess(op('/c/c_out').nodeX, op('/c/g').nodeX)
+        self.assertEqual(self.ok('overlaps', '/c'), 'no overlapping OPs in 1 COMPs')
+
+    def test_py_leaves_ops_the_script_placed_itself(self):
+        script = ("p = op('/').create(baseCOMP, 'c')\n"
+                  "a = p.create(noiseTOP, 'a'); a.nodeX, a.nodeY = 0, 0\n"
+                  "b = p.create(nullTOP, 'b'); b.nodeX, b.nodeY = 500, -300\n")
+        out = td.send(self.qdir(), '.py', script, 5)
+        self.assertNotIn('/c lay', out['stdout'])
+        op = self.w.globals['op']
+        self.assertEqual((op('/c/b').nodeX, op('/c/b').nodeY), (500, -300))
+        # A script that makes nothing moves nothing, even where others overlap.
+        before = [(c.name, c.nodeX, c.nodeY) for c in op('/project1').children]
+        out = td.send(self.qdir(), '.py', 'result = len(root.children)', 5)
+        self.assertEqual(out['stdout'], '')
+        self.assertEqual(before, [(c.name, c.nodeX, c.nodeY) for c in op('/project1').children])
+
     def test_reload_replaces_old_loop(self):
         self.load()
         time.sleep(0.05)

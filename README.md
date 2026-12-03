@@ -133,6 +133,7 @@ What to know before use, such as the workflow, how TD behaves and examples of `b
 - `build` into an empty COMP arranges the OPs along the wiring, from left to right.
 - An OP that another reads, through an expression or a setting such as a material, sits beside it as if wired into it, such as an LFO just left of the OP it drives.
 - In a COMP that already holds others, new OPs go beside the OP they are wired to. Nothing that was there moves, except when an OP is put into an existing wire without room: then everything to its right moves over, and the reply says so.
+- A `py` script's `create()` puts every OP on one spot. After the script, the OPs it made that lie on another are arranged in the same way as `build` arranges what it makes, and the reply says so. OPs the script placed itself without overlap stay where it put them.
 - `layout` arranges a whole COMP again, so it refuses a COMP that holds OPs someone else placed. Pass `--yes` when the owner asked for it to be tidied.
 - The bridge remembers what it placed only while TD runs.
 
@@ -192,7 +193,7 @@ python3 -m unittest discover -s tests          # needs no TD; tests/fake_td.py s
 python3 td.py open scratch.toe && python3 tests/live.py   # needs a real TD
 ```
 
-`tests/live.py` builds random networks of 6, 25 and 60 OPs inside one COMP, adds to them, scatters and tidies them. After each step it checks that no OP overlaps another, no wire runs right to left, nothing moved unasked and TD reports no error. It removes the COMP at the end.
+`tests/live.py` builds random networks of 6, 25 and 60 OPs inside one COMP, by `build` and by `py` scripts, adds to them, scatters and tidies them. After each step it checks that no OP overlaps another, no wire runs right to left, nothing moved unasked and TD reports no error. It removes the COMP at the end.
 
 ## Use of generative AI
 
