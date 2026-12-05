@@ -83,6 +83,7 @@ except Exception:
 _state = sys.modules.setdefault('_touchdesigner_bridge_state', types.SimpleNamespace(gen=0))
 _state.gen += 1
 _gen = _state.gen
+_loaded = time.time()   # td.py reloads a bridge older than its file
 _ticks = [0]
 _pending = []  # requests that span several frames (generators)
 
@@ -2605,7 +2606,7 @@ def _tick():
         if _ticks[0] % _HEARTBEAT_FRAMES == 1:
             _write_json(os.path.join(_out, 'alive.json'), {
                 'time': time.time(), 'frame': absTime.frame, 'toe': project.name, 'build': app.build,
-                'pid': os.getpid(), 'bin': getattr(app, 'binFolder', ''),
+                'pid': os.getpid(), 'bin': getattr(app, 'binFolder', ''), 'loaded': _loaded,
             })
     except Exception:
         print('touchdesigner-bridge:', traceback.format_exc())

@@ -54,6 +54,14 @@ Choosing the TD:
 - The TouchDesigner executable is looked for in `C:\Program Files\Derivative` on Windows and `/Applications` on macOS. Elsewhere, set `TOUCHDESIGNER_BIN` to its bin folder (on macOS, `TouchDesigner.app/Contents/MacOS`).
 - `open` uses the build the .toe was saved with, or a newer one when that is not installed. It never uses an older one: an older build drops what it does not know, such as every POP in a 2023 build, and saving loses it.
 
+## Updating
+
+`td.py` does not update itself. Once an hour at most, a command asks the remote of the clone whether a newer version is out, and if so says how many commits it is behind, their titles, and the `git pull` line to run. Whether to pull is left to you or the agent.
+
+- A TD whose bridge is older than `touchdesigner_bridge.py` on disk is reloaded before the next command: after a pull, and after you edit the file by hand.
+- Nothing is said when git is missing or the remote does not answer, for example offline.
+- Set `TOUCHDESIGNER_BRIDGE_UPDATE=0` to stop asking.
+
 ## Commands
 
 `python3 td.py help` prints every command. These are the common ones.

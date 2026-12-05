@@ -78,6 +78,7 @@ Every command except py takes --when 'EXPR' [--wait 60]: it runs in the first fr
   and is refused if that does not happen within --wait seconds. The expression sees the same names as py (op, absTime, ...).
   Example: td.py top /project1/out_final --when 'absTime.seconds % 38 > 9' --max 0 --crop 800,400,320,180
 The folder can be changed with the TOUCHDESIGNER_BRIDGE_DIR environment variable.
+A git clone says when a newer version is out, checked at most once an hour; TOUCHDESIGNER_BRIDGE_UPDATE=0 turns that off.
 """
 import json
 import os
@@ -157,6 +158,68 @@ def guide_seen(mark=False):
         except OSError:
             pass
     return seen
+
+
+UPDATE_EVERY = 3600   # how often a checkout asks its remote for a newer version, in seconds
+
+
+def newer_version(here=HERE):
+    """Say when the remote branch this clone follows has commits it lacks. Asks at most once per UPDATE_EVERY,
+    and only fetches: pulling is left to the person or the agent, who can read what changed first.
+    Returns the message, or None. Says nothing when git is missing, offline or slow."""
+    if os.environ.get('TOUCHDESIGNER_BRIDGE_UPDATE') == '0' or not os.path.exists(os.path.join(here, '.git')):
+        return None
+    key = 'update_checked ' + here
+    if time.time() - _cache().get(key, 0) < UPDATE_EVERY:
+        return None
+    try:
+        _cache({key: time.time()})   # first, so that commands run side by side do not all fetch
+    except OSError:
+        pass
+    env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+
+    def git(*a, timeout=10):
+        # stdin closed: `py -` reads its script from stdin after this, and git must not take it.
+        return subprocess.run(['git', '-C', here] + list(a), stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=timeout, env=env)
+    try:
+        if git('rev-parse', '--abbrev-ref', '@{upstream}').returncode:
+            return None
+        if git('fetch', '--quiet', timeout=15).returncode:
+            return None
+        log = git('log', '--format=%s', 'HEAD..@{upstream}').stdout.strip().splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not log:
+        return None
+    return ('touchdesigner-bridge: a newer version is out (%d commit%s: %s%s). To update: git -C "%s" pull'
+            % (len(log), '' if len(log) == 1 else 's', '; '.join(log[:3]), '; ...' if len(log) > 3 else '', here))
+
+
+def bridge_is_stale(d):
+    """Whether the TD answering in d runs an older touchdesigner_bridge.py than the one on disk.
+    Said once per pid and file version, so a clock that differs between TD and this shell cannot make it
+    reload on every command."""
+    try:
+        with open(os.path.join(d, 'out', 'alive.json'), encoding='utf-8') as fp:
+            a = json.load(fp)
+        mtime = os.path.getmtime(os.path.join(HERE, 'touchdesigner_bridge.py'))
+    except (OSError, ValueError):
+        return False
+    if a.get('loaded') is not None and a['loaded'] >= mtime:
+        return False
+    key = 'reloaded %s' % a.get('pid')
+    if _cache().get(key) == mtime:
+        return False
+    try:
+        _cache({key: mtime})
+    except OSError:
+        pass
+    return True
+
+
+def reload_bridge(d, timeout):
+    return send(d, '.py', setup_line() + "\nresult = 'reloaded'", timeout)
 
 
 def mac_window(pid):
@@ -538,6 +601,9 @@ def send(d, ext, body, timeout):
 
 def main():
     argv = sys.argv[1:]
+    said = newer_version()
+    if said:
+        print(said, file=sys.stderr)
     if not argv or argv[0] in ('help', '-h', '--help'):
         print(__doc__.strip())
         return 0
@@ -612,6 +678,10 @@ def main():
     if d is None:
         print(why, file=sys.stderr)
         return 2
+    if cmd not in ('reload', 'stop', 'uninstall') and bridge_is_stale(d):
+        out = reload_bridge(d, timeout)
+        print('touchdesigner-bridge: the bridge in TD was older than touchdesigner_bridge.py: ' +
+              ('reloaded' if out and out['ok'] else 'reload failed, run td.py reload'), file=sys.stderr)
     if cmd == 'shot':
         code, said = shot(d, args[0] if args else None, kw.get('file'), timeout)
         print(said, file=sys.stderr if code else sys.stdout)
@@ -659,8 +729,7 @@ def main():
             # TD writes the file, so give it a path it can see.
             kw['file'] = to_td(kw['file'])
         elif cmd == 'reload':
-            path = setup_line()
-            out = send(d, '.py', path + "\nresult = 'reloaded'", timeout)
+            out = reload_bridge(d, timeout)
             print(out['result'] if out and out['ok'] else (out or {}).get('error', 'timeout'))
             return 0 if out and out['ok'] else 1
         out = send(d, '.json', json.dumps({'cmd': cmd, 'args': args, 'kw': kw}), timeout)

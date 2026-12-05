@@ -54,6 +54,14 @@ exec(open(r'C:\path\to\touchdesigner-bridge\touchdesigner_bridge.py', encoding='
 - TD の実行ファイルは、Windows では `C:\Program Files\Derivative`、macOS では `/Applications` から検索します。別の場所にある場合は、`TOUCHDESIGNER_BIN` に bin フォルダを指定します（macOS では `TouchDesigner.app/Contents/MacOS`）。
 - `open` は .toe を保存したビルドで開き、そのビルドがインストールされていない場合はより新しいビルドを使用します。古いビルドは未対応の要素（2023 のビルドでは POP 全般）を読み飛ばし、そのまま保存するとデータが失われるので、古いビルドでは開きません。
 
+## 更新
+
+`td.py` は自動では更新しません。最大で 1 時間に 1 回、コマンドの実行時に clone 元のリポジトリに新しい版があるかを確認し、ある場合は、遅れているコミットの数と題名、更新に使う `git pull` のコマンドを出力します。pull するかどうかは、利用者かエージェントが判断します。
+
+- TD に読み込まれているブリッジがディスク上の `touchdesigner_bridge.py` より古い場合は、次のコマンドの前に読み込み直します。pull した後と、ファイルを手で編集した後が該当します。
+- git がない場合や、オフラインなどでリモートから応答がない場合は何も出力しません。
+- 確認を止める場合は、`TOUCHDESIGNER_BRIDGE_UPDATE=0` を設定します。
+
 ## コマンド
 
 全てのコマンドは `python3 td.py help` で確認できます。主なコマンドを以下に示します。

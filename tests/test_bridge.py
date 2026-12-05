@@ -12,6 +12,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, ROOT)
 
+os.environ['TOUCHDESIGNER_BRIDGE_UPDATE'] = '0'   # the tests must not pull this checkout
 import fake_td  # noqa: E402
 import td  # noqa: E402
 
@@ -1364,6 +1365,77 @@ class ClientTest(unittest.TestCase):
             self.assertIn('read the guide', run('layout', '/a'))
         finally:
             td.pick, td.send, sys.argv, td.queue_dir = old
+
+    def fake_cache(self):
+        store = {}
+
+        def cache(update=None):
+            store.update(update or {})
+            return dict(store)
+        old = td._cache
+        td._cache = cache
+        self.addCleanup(setattr, td, '_cache', old)
+        return store
+
+    def test_a_newer_version_is_announced_not_pulled(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
+                   GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+
+        def git(cwd, *a):
+            subprocess.run(['git'] + list(a), cwd=cwd, env=env, check=True, capture_output=True)
+        up, here = os.path.join(tmp.name, 'up'), os.path.join(tmp.name, 'here')
+        git(tmp.name, 'init', '-q', '-b', 'main', up)
+
+        def commit(text):
+            with open(os.path.join(up, 'GUIDE.md'), 'w') as fp:
+                fp.write(text)
+            git(up, 'add', '.')
+            git(up, 'commit', '-qm', text)
+        commit('one')
+        git(tmp.name, 'clone', '-q', up, here)
+        store = self.fake_cache()
+        saved = os.environ.pop('TOUCHDESIGNER_BRIDGE_UPDATE')
+        self.addCleanup(os.environ.__setitem__, 'TOUCHDESIGNER_BRIDGE_UPDATE', saved)
+        old_env = os.environ.copy()
+        os.environ.update({k: v for k, v in env.items() if k.startswith('GIT_')})
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old_env)))
+
+        self.assertIsNone(td.newer_version(here))                 # up to date
+        commit('two')
+        commit('three')
+        self.assertIsNone(td.newer_version(here))                 # asked within the hour: not again
+        store.clear()
+        said = td.newer_version(here)
+        self.assertIn('2 commits: three; two', said)
+        self.assertIn('git -C "%s" pull' % here, said)
+        with open(os.path.join(here, 'GUIDE.md')) as fp:
+            self.assertEqual(fp.read(), 'one')                    # only said, not pulled
+        store.clear()
+        os.environ['TOUCHDESIGNER_BRIDGE_UPDATE'] = '0'
+        self.assertIsNone(td.newer_version(here))                 # turned off
+        del os.environ['TOUCHDESIGNER_BRIDGE_UPDATE']
+        self.assertIsNone(td.newer_version(tmp.name))             # not a clone
+
+    def test_a_bridge_older_than_its_file_is_reloaded_once(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.fake_cache()
+        os.makedirs(os.path.join(tmp.name, 'out'))
+        mtime = os.path.getmtime(os.path.join(ROOT, 'touchdesigner_bridge.py'))
+
+        def alive(**a):
+            with open(os.path.join(tmp.name, 'out', 'alive.json'), 'w') as fp:
+                json.dump(dict({"pid": 1}, **a), fp)
+        alive(loaded=mtime + 5)
+        self.assertFalse(td.bridge_is_stale(tmp.name))
+        alive()                                                   # a bridge from before the load time was written
+        self.assertTrue(td.bridge_is_stale(tmp.name))
+        self.assertFalse(td.bridge_is_stale(tmp.name))            # once, even if TD's clock is behind
+        alive(pid=2, loaded=mtime - 5)
+        self.assertTrue(td.bridge_is_stale(tmp.name))
+        self.assertFalse(td.bridge_is_stale(os.path.join(tmp.name, 'none')))
 
     def test_parse(self):
         self.assertEqual(td.parse(['/a', '--depth', '2', '--all', '--type', '*TOP']),
