@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sys
@@ -1193,6 +1194,119 @@ class BridgeTest(unittest.TestCase):
         self.assertIn('frames is', self.cmd('click', '/project1/ui', frames='abc')['error'])
         self.assertEqual(calls, [])
 
+    def test_click_draws_a_panel_drawn_nowhere_in_a_viewer(self):
+        p = self.w.globals['op']('/project1')
+        panel = fake_td.OP('ui', 'containerCOMP', 'COMP', p)
+        btn = fake_td.OP('go', 'buttonCOMP', 'COMP', panel)
+        btn.panel = types.SimpleNamespace(state=0.0, u=0.0, v=0.0)
+        panel.panel = types.SimpleNamespace(state=0.0, u=0.0, v=0.0)
+        calls, shown = [], []
+
+        def interact(u, v, left=False, right=False, **kw):
+            calls.append(left)
+            if shown:
+                btn.panel.state = 1.0 if left else 0.0            # a momentary button, drawn
+        panel.interactMouse = interact
+        panel.interactStatus = lambda: [['__MOUSE__', btn, 'touch', True]] if shown and calls[-1] else []
+        panel.interactClear = lambda: calls.append('clear')
+        panel.openViewer = lambda **kw: shown.append(kw)
+        panel.closeViewer = lambda: calls.append('closed')
+        panel.scriptErrors = lambda recurse=False: ''
+        out = self.ok('click', '/project1/ui')
+        self.assertEqual(shown, [{'unique': True, 'borders': False}])
+        self.assertEqual(calls, [True, False, 'clear', True, False, 'clear', 'closed'])
+        self.assertIn('taken by /project1/ui/go (in a viewer opened for the click', out)
+        self.assertIn('go  state 0 -> 1 -> 0', out)
+        self.assertIn('(values: before -> while held down -> after)', out)
+        # Nothing changes and nothing takes it: said as such, and the viewer is still closed.
+        shown[:], calls[:] = [], []
+        panel.interactStatus = lambda: []
+        btn.panel.state = 0.0
+        panel.interactMouse = lambda u, v, left=False, **kw: calls.append(left)
+        out = self.ok('click', '/project1/ui')
+        self.assertIn('no panel took the click', out)
+        self.assertIn('no panel value changed, while the button was down or after', out)
+        self.assertEqual(calls[-1], 'closed')
+
+    def test_click_leaves_no_viewer_and_no_button_down(self):
+        p = self.w.globals['op']('/project1')
+        panel = fake_td.OP('ui', 'containerCOMP', 'COMP', p)
+        panel.panel = types.SimpleNamespace(state=0.0, u=0.0, v=0.0)
+        calls = []
+        panel.interactMouse = lambda u, v, left=False, **kw: calls.append(left)
+        panel.interactStatus = lambda: []
+        panel.interactClear = lambda: calls.append('clear')
+        panel.openViewer = lambda **kw: calls.append('opened')
+        panel.closeViewer = lambda: calls.append('closed')
+        panel.scriptErrors = lambda recurse=False: ''
+        # Outside the panel: refused, nothing pressed and no viewer.
+        self.assertIn('outside it', self.cmd('click', '/project1/ui', u=1.5)['error'])
+        self.assertEqual(calls, [])
+        # Perform mode: no viewer over the show.
+        proj = self.ns['project']
+        self.ns['ui'].performMode = True
+        proj.performWindowPath = '/perform'
+        try:
+            out = self.ok('click', '/project1/ui')
+        finally:
+            self.ns['ui'].performMode = False
+            del proj.performWindowPath
+        self.assertIn('no panel took the click', out)
+        self.assertNotIn('opened', calls)
+        # A value that cannot be read while held: the button comes up and the viewer is closed.
+        calls[:] = []
+        real = self.ns['_panel_values']
+        n = [0]
+
+        def values(c):
+            n[0] += 1
+            if n[0] > 1:
+                raise RuntimeError('gone')
+            return real(c)
+        self.ns['_panel_values'] = values
+        try:
+            self.assertIn('gone', self.cmd('click', '/project1/ui')['error'])
+        finally:
+            self.ns['_panel_values'] = real
+        self.assertEqual(calls, [True, False, 'clear', 'opened', True, False, 'clear', 'closed'])
+
+    def test_record_falls_back_to_a_codec_the_build_has(self):
+        self.ok('new', '/', 'noiseTOP', 'pic')
+        real_errors = fake_td.OP.errors
+
+        def errors(o, recurse=False):
+            if o.OPType == 'moviefileoutTOP' and o.par.videocodec.val == 'h264':
+                return 'Error: H.264 needs a Commercial license (/bridge_record)'
+            return real_errors(o, recurse)
+        fake_td.OP.errors = errors
+        self.addCleanup(setattr, fake_td.OP, 'errors', real_errors)
+        codecs = fake_td.MOVIE_CODECS
+        fake_td.MOVIE_CODECS = ['mpeg4', 'h264']
+        self.addCleanup(setattr, fake_td, 'MOVIE_CODECS', codecs)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.ok('record', '/pic', seconds=0.05, file=os.path.join(tmp, 'y.mov'))
+            self.assertIn('recorded as MPEG-4', out)
+            self.assertTrue(os.path.exists(os.path.join(tmp, 'y.mov')))
+
+    def test_record_keeps_an_mp4_when_h264_fails(self):
+        self.ok('new', '/', 'noiseTOP', 'pic')
+        real = fake_td.OP.errors
+
+        def errors(o, recurse=False):
+            if o.OPType == 'moviefileoutTOP' and o.par.videocodec.val == 'h264':
+                return 'Error: H.264 needs a Commercial license (/bridge_record)'
+            return real(o, recurse)
+        fake_td.OP.errors = errors
+        self.addCleanup(setattr, fake_td.OP, 'errors', real)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.ok('record', '/pic', seconds=0.05, file=os.path.join(tmp, 'x.mp4'))
+            self.assertIn('mpeg4', out)
+            self.assertIn('note  recorded as MPEG-4, because H.264 failed: H.264 needs a Commercial license', out)
+            self.assertTrue(os.path.exists(os.path.join(tmp, 'x.mp4')))
+            out = self.ok('record', '/pic', seconds=0.05, file=os.path.join(tmp, 'y.mov'))
+            self.assertIn('recorded as Motion JPEG', out)
+            self.assertTrue(os.path.exists(os.path.join(tmp, 'y.mov')))
+
     def test_err_says_what_a_license_shrank(self):
         o = self.w.globals['op']('/project1/null1')
         o._warnings = 'Warning: Resolution limited to max 1280x1280 with Non-Commercial key. (/project1/null1)'
@@ -1367,6 +1481,32 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.w.queue, [])
         self.assertEqual(td.instances(self.dir), [])
         self.assertIn('not responding', td.pick(self.dir)[1])
+
+
+    def test_the_bridge_reports_the_file_it_was_loaded_from(self):
+        path = os.path.join(ROOT, 'touchdesigner_bridge.py')
+        with open(path, 'rb') as fp:
+            mine = hashlib.sha1(fp.read()).hexdigest()
+        with open(path, encoding='utf-8') as fp:
+            ns = dict(self.w.globals)
+            exec(compile(fp.read(), path, 'exec'), ns)
+        self.assertEqual((ns['_file'], ns['_sha1']), (path, mine))
+        with open(path, encoding='utf-8') as fp:
+            ns = dict(self.w.globals)
+            exec(fp.read(), ns)                                   # pasted as text: no file to name
+        self.assertEqual((ns['_file'], ns['_sha1']), ('', None))
+        alive = {}
+        for _ in range(200):
+            try:
+                with open(os.path.join(self.dir, str(os.getpid()), 'out', 'alive.json'), encoding='utf-8') as fp:
+                    alive = json.load(fp)
+                if 'sha1' in alive:
+                    break
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.01)
+        self.assertIn('sha1', alive)
+        self.assertIn('file', alive)
 
 
 class OldBuildTest(BridgeTest):
@@ -1548,6 +1688,37 @@ class ClientTest(unittest.TestCase):
             # The folder test runs on this machine's paths, so only the shape of the answer is checked here.
             self.assertTrue(found is None or found.endswith('/Git'))
 
+    def test_git_bash_root_from_exepath_ending_in_bin(self):
+        # Git for Windows sets EXEPATH to C:\\Program Files\\Git\\bin on some installs.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(os.path.join(tmp, 'Git')).replace(os.sep, '/')
+            os.makedirs(os.path.join(root, 'usr', 'bin'))
+            os.makedirs(os.path.join(root, 'bin'))
+            open(os.path.join(root, 'usr', 'bin', 'msys-2.0.dll'), 'w').close()
+            self.assertEqual(td._msys_dir(root + '/bin'), root)
+            self.assertEqual(td._msys_dir(root + '/bin/'), root)
+            self.assertEqual(td._msys_dir(root), root)
+            self.assertIsNone(td._msys_dir(tmp))
+            name, env, run = td.os.name, dict(os.environ), td.subprocess.run
+            try:
+                td.os.name = 'nt'
+                os.environ['EXEPATH'] = root.replace('/', '\\') + '\\bin'
+                def no_cygpath(*a, **k): raise OSError('no cygpath')
+                td.subprocess.run = no_cygpath
+                self.assertEqual(td.msys_root(['ls', 'C:/Program Files/Git/project1']), root)
+                # cygpath -m / answers first, whatever EXEPATH holds.
+                os.environ['EXEPATH'] = 'C:\\elsewhere\\bin'
+                td.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, root + '\n', '')
+                self.assertEqual(td.msys_root(['ls', 'C:/Program Files/Git/project1']), root)
+                # No argument with a drive: nothing to turn back, and cygpath is not run.
+                td.subprocess.run = no_cygpath
+                self.assertIsNone(td.msys_root(['ls', '/project1']))
+            finally:
+                td.os.name = name
+                td.subprocess.run = run
+                os.environ.clear()
+                os.environ.update(env)
+
     def test_git_bash_paths_are_turned_back(self):
         root = 'C:/Program Files/Git'
         argv = ['ls', 'C:/Program Files/Git/project1', '--file', 'C:/Users/me/AppData/Local/Temp/a.png',
@@ -1726,24 +1897,45 @@ class ClientTest(unittest.TestCase):
         del os.environ['TOUCHDESIGNER_BRIDGE_UPDATE']
         self.assertIsNone(td.newer_version(tmp.name))             # not a clone
 
-    def test_a_bridge_older_than_its_file_is_reloaded_once(self):
+    def test_a_bridge_other_than_its_file_is_reloaded_once(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.fake_cache()
         os.makedirs(os.path.join(tmp.name, 'out'))
-        mtime = os.path.getmtime(os.path.join(ROOT, 'touchdesigner_bridge.py'))
+        here = os.path.join(ROOT, 'touchdesigner_bridge.py')
+        with open(here, 'rb') as fp:
+            mine = hashlib.sha1(fp.read()).hexdigest()
 
         def alive(**a):
             with open(os.path.join(tmp.name, 'out', 'alive.json'), 'w') as fp:
                 json.dump(dict({"pid": 1}, **a), fp)
-        alive(loaded=mtime + 5)
-        self.assertFalse(td.bridge_is_stale(tmp.name))
-        alive()                                                   # a bridge from before the load time was written
-        self.assertTrue(td.bridge_is_stale(tmp.name))
-        self.assertFalse(td.bridge_is_stale(tmp.name))            # once, even if TD's clock is behind
-        alive(pid=2, loaded=mtime - 5)
-        self.assertTrue(td.bridge_is_stale(tmp.name))
-        self.assertFalse(td.bridge_is_stale(os.path.join(tmp.name, 'none')))
+        alive(file=here, sha1=mine, loaded=0)                    # same content: the load time does not matter
+        self.assertEqual(td.bridge_is_stale(tmp.name), '')
+        alive(loaded=time.time() + 3600)                          # from before the SHA-1 was written
+        self.assertIn('older', td.bridge_is_stale(tmp.name))
+        self.assertEqual(td.bridge_is_stale(tmp.name), '')        # once per pid and content
+        alive(loaded=time.time() + 7200)                          # another load of an old copy into that TD
+        self.assertIn('older', td.bridge_is_stale(tmp.name))
+        # An old copy in another folder, loaded after this file was last changed.
+        alive(pid=2, file='/elsewhere/touchdesigner_bridge.py', sha1='0' * 40, loaded=time.time() + 3600)
+        why = td.bridge_is_stale(tmp.name)
+        self.assertIn('loaded from /elsewhere/touchdesigner_bridge.py', why)
+        alive(pid=3, file=here, sha1='0' * 40)                     # this file, changed since it was loaded
+        self.assertIn('differed', td.bridge_is_stale(tmp.name))
+        alive(pid=4, file='', sha1=None)                          # pasted as text: the file is not known
+        self.assertIn('differed', td.bridge_is_stale(tmp.name))
+        self.assertEqual(td.bridge_is_stale(os.path.join(tmp.name, 'none')), '')
+
+    def test_a_path_from_td_is_compared_as_td_sees_it(self):
+        old, to_td = td.IS_WSL, td.to_td
+        td.IS_WSL = True
+        td.to_td = lambda p: 'C:\\Users\\My Name\\touchdesigner-bridge\\touchdesigner_bridge.py'
+        try:
+            self.assertTrue(td._same_file('C:/Users/my name/proj/../touchdesigner-bridge/touchdesigner_bridge.py', 'x'))
+            self.assertTrue(td._same_file('C:\\Users\\My Name\\touchdesigner-bridge\\touchdesigner_bridge.py', 'x'))
+            self.assertFalse(td._same_file('D:\\them\\touchdesigner_bridge.py', 'x'))
+        finally:
+            td.IS_WSL, td.to_td = old, to_td
 
     def test_parse(self):
         self.assertEqual(td.parse(['/a', '--depth', '2', '--all', '--type', '*TOP']),
@@ -1751,7 +1943,8 @@ class ClientTest(unittest.TestCase):
 
     def test_setup_line_points_at_the_bridge(self):
         line = td.setup_line()
-        self.assertTrue(line.startswith("exec(open(r'"))
+        self.assertTrue(line.startswith("exec(compile(open(r'"))
+        self.assertEqual(line.count('touchdesigner_bridge.py'), 2)
         self.assertIn('touchdesigner_bridge.py', line)
 
     def test_windows_paths_become_wsl_paths(self):

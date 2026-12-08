@@ -60,7 +60,7 @@ exec(open(r'C:\path\to\touchdesigner-bridge\touchdesigner_bridge.py', encoding='
 
 `td.py` は自動では更新しません。最大で 1 時間に 1 回、コマンドの実行時に clone 元のリポジトリに新しい版があるかを確認し、ある場合は、遅れているコミットの数と題名、更新に使う `git pull` のコマンドを出力します。pull するかどうかは、利用者かエージェントが判断します。
 
-- TD に読み込まれているブリッジがディスク上の `touchdesigner_bridge.py` より古い場合は、次のコマンドの前に読み込み直します。pull した後と、ファイルを手で編集した後が該当します。
+- TD に読み込まれているブリッジが `td.py` と同じフォルダの `touchdesigner_bridge.py` と異なる場合は、次のコマンドの前に読み込み直します。pull した後、ファイルを手で編集した後、.toe が別のフォルダにある古い写しを読み込んだ場合が該当します。中身で比較するので、TD が読み込んだ時刻には左右されません。
 - git がない場合や、オフラインなどでリモートから応答がない場合は何も出力しません。
 - 確認を止める場合は、`TOUCHDESIGNER_BRIDGE_UPDATE=0` を設定します。
 
@@ -165,7 +165,7 @@ python3 td.py wait --when 'op("/project1/timer1")["done"].eval() == 1'   # 式�
 - `top`、`motion`、`compare`、`sheet`、`panel`、`record` は、`--file` で指定したパスに保存します。省略した場合は一時フォルダ内の `touchdesigner-bridge/<pid>/img` に保存し、そのパスを返します。
 - このフォルダは TD を終了しても残ります。終了してから 10 分以上経ったフォルダは、次にいずれかの TD がブリッジを読み込んだときに削除されます。残したい画像は `--file` で保存先を指定してください。
 - macOS で `shot` と `panel` を使用するには、ターミナルに画面収録の権限が必要です。Windows では TD が自身のウィンドウをキャプチャするので、SSH や WSL からも実行できます。
-- `record` は、Non-Commercial ライセンスなど H.264 を使えない環境では Motion JPEG で書き出し、その理由を出力します。
+- `record` は、Non-Commercial ライセンスなど H.264 を使えない環境では、ファイル名が .mp4 なら MPEG-4、.mov なら Motion JPEG で書き出し、その理由を出力します。
 
 ## cook 時間の見方
 
@@ -201,7 +201,7 @@ Windows と macOS の TouchDesigner 2023 以降のビルドを対象にしてい
 - TouchDesigner 2025.33230、macOS
 - TouchDesigner 2023.12600、Windows 11（WSL2 から操作）。OP の配置、`shot`、`tests/live.py` は確認していません。
 
-`panel` と `click` は macOS でだけ確認しました。Git Bash への対応は、Git Bash を模擬したテストでだけ確認しています。
+`panel` と `click` は macOS と Windows で確認しました。Windows では Git Bash から操作しています。`EXEPATH` が Git の `bin` フォルダを指す環境でパスを戻せることは、Git Bash を模擬したテストでだけ確認しています。
 
 ## テスト
 

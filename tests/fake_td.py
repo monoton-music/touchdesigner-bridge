@@ -8,6 +8,9 @@ import itertools
 import types
 
 
+# The codecs a Movie File Out TOP offers; a test may change it.
+MOVIE_CODECS = ['mjpa', 'mpeg4', 'h264', 'hap']
+
 class ParMode:
     CONSTANT = 'ParMode.CONSTANT'
     EXPRESSION = 'ParMode.EXPRESSION'
@@ -239,7 +242,7 @@ class OP:
             o.addPar('camera', '', style='COMP')
             o.addPar('geometry', '', style='COMP')
         if optype == 'moviefileoutTOP':
-            o.addPar('videocodec', 'mjpa', style='Menu', menuNames=['mjpa', 'h264', 'hap'])
+            o.addPar('videocodec', 'mjpa', style='Menu', menuNames=list(MOVIE_CODECS))
             o.addPar('file', 'TDMovieOut.0.mov', style='File', expr="'TDMovieOut' + me.fileSuffix")
             o.addPar('record', 0, style='Toggle')
             rec, movie = o.par.record, o

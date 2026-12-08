@@ -96,8 +96,10 @@ Output is UTF-8 on every system. In Git Bash on Windows, OP paths that Git Bash 
 are turned back (MSYS_NO_PATHCONV=1 is not needed).
 A git clone says when a newer version is out, checked at most once an hour; TOUCHDESIGNER_BRIDGE_UPDATE=0 turns that off.
 """
+import hashlib
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -212,26 +214,51 @@ def newer_version(here=HERE):
             % (len(log), '' if len(log) == 1 else 's', '; '.join(log[:3]), '; ...' if len(log) > 3 else '', here))
 
 
+def _same_file(td_path, local):
+    """Whether a path TD gave and a local path name the same file. On Windows and WSL, compared as TD sees
+    both: a path with spaces, forward slashes or .. is not turned into a local one first."""
+    if IS_WSL or os.name == 'nt':
+        def norm(p):
+            return posixpath.normpath(p.replace('\\', '/')).lower()
+        return norm(td_path) == norm(to_td(local))
+    return os.path.realpath(td_path) == os.path.realpath(local)
+
+
 def bridge_is_stale(d):
-    """Whether the TD answering in d runs an older touchdesigner_bridge.py than the one on disk.
-    Said once per pid and file version, so a clock that differs between TD and this shell cannot make it
-    reload on every command."""
+    """Why the TD answering in d runs a touchdesigner_bridge.py other than the one beside this td.py, or ''.
+    Compared by content (a SHA-1 the bridge takes of its file when it loads), so an old copy that TD loaded
+    from another folder is caught whenever it was loaded. A bridge that predates the SHA-1 is old by that
+    alone. Said once per load in TD and file content, so a reload that does not take cannot repeat on every
+    command."""
     try:
         with open(os.path.join(d, 'out', 'alive.json'), encoding='utf-8') as fp:
             a = json.load(fp)
-        mtime = os.path.getmtime(os.path.join(HERE, 'touchdesigner_bridge.py'))
+        with open(os.path.join(HERE, 'touchdesigner_bridge.py'), 'rb') as fp:
+            mine = hashlib.sha1(fp.read()).hexdigest()
     except (OSError, ValueError):
-        return False
-    if a.get('loaded') is not None and a['loaded'] >= mtime:
-        return False
-    key = 'reloaded %s' % a.get('pid')
-    if _cache().get(key) == mtime:
-        return False
+        return ''
+    if not isinstance(a, dict):
+        return ''
+    if a.get('sha1') == mine:
+        return ''
+    if 'sha1' not in a:
+        why = 'the bridge in TD was older than touchdesigner_bridge.py'
+    else:
+        where = a.get('file') or ''
+        here = os.path.join(HERE, 'touchdesigner_bridge.py')
+        same = where and _same_file(where, here)
+        why = ('the bridge in TD was loaded from %s, not from %s' % (where, here) if where and not same else
+               'the bridge in TD differed from touchdesigner_bridge.py')
+    # One key per load in TD: a reload that does not take is not repeated, and a later load of another
+    # copy into the same TD is caught again.
+    key = 'reloaded %s %s' % (a.get('pid'), a.get('loaded'))
+    if _cache().get(key) == mine:
+        return ''
     try:
-        _cache({key: mtime})
+        _cache({key: mine})
     except OSError:
         pass
-    return True
+    return why
 
 
 def reload_bridge(d, timeout):
@@ -672,7 +699,9 @@ def launch(bin_dir, file):
 
 def setup_line():
     """The line to paste into the TD textport, written with the path TD sees."""
-    return "exec(open(r'%s', encoding='utf-8').read())" % to_td(os.path.join(HERE, 'touchdesigner_bridge.py'))
+    # compile() with the path, so the bridge knows which file it was loaded from.
+    p = to_td(os.path.join(HERE, 'touchdesigner_bridge.py'))
+    return "exec(compile(open(r'%s', encoding='utf-8').read(), r'%s', 'exec'))" % (p, p)
 
 
 def copy_to_clipboard(text):
@@ -802,31 +831,46 @@ def utf8_stdio():
             pass
 
 
+def _msys_dir(path):
+    """path, or the folder above it, when that folder is an MSYS root (it holds usr/bin/msys-2.0.dll), with
+    forward slashes. Git for Windows sets EXEPATH to its bin folder on some installs (C:\\Program Files\\Git\\bin)
+    and to its top folder on others."""
+    path = path.replace('\\', '/').rstrip('/')
+    for d in (path, path.rsplit('/', 1)[0] if '/' in path else path):
+        if os.path.isfile(os.path.join(d, 'usr', 'bin', 'msys-2.0.dll')):
+            return d
+    return None
+
+
 def msys_root(argv=()):
     """The Windows folder that a POSIX path starting with / is turned into by Git Bash (MSYS), with forward
     slashes, or None outside Git Bash. Git Bash rewrites every argument that looks like a POSIX path before
-    Python sees it, so /project1/noise1 arrives as C:/Program Files/Git/project1/noise1. Found from what Git
-    Bash sets, or failing that from an argument that starts inside a folder holding usr/bin/msys-2.0.dll."""
+    Python sees it, so /project1/noise1 arrives as C:/Program Files/Git/project1/noise1. Looked for only when
+    an argument starts with a drive; then asked of cygpath, else taken from EXEPATH, else from the argument
+    itself (the part of it that holds usr/bin/msys-2.0.dll)."""
     if os.name != 'nt':
         return None
-    root = os.environ.get('EXEPATH')
-    if not root and os.environ.get('MSYSTEM'):
-        try:
-            root = subprocess.run(['cygpath', '-m', '/'], capture_output=True, text=True, timeout=5).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            root = None
+    drives = [m.group(1) for m in (re.match(r'^(?:[^=]*=)?([A-Za-z]:[\\/].*)$', a) for a in argv) if m]
+    if not drives:
+        return None
+    try:
+        root = subprocess.run(['cygpath', '-m', '/'], capture_output=True, text=True, timeout=5).stdout.strip()
+        root = _msys_dir(root) if root else None
+    except (OSError, subprocess.SubprocessError):
+        root = None
+    if not root and os.environ.get('EXEPATH'):
+        root = _msys_dir(os.environ['EXEPATH'])
     if not root:
-        for a in argv:
-            m = re.match(r'^(?:[^=]*=)?([A-Za-z]:[\\/].*)$', a)
-            parts = re.split(r'[\\/]', m.group(1)) if m else []
+        for path in drives:
+            parts = re.split(r'[\\/]', path)
             for k in range(2, len(parts) + 1):
-                head = '/'.join(parts[:k])
-                if os.path.isfile(os.path.join(head, 'usr', 'bin', 'msys-2.0.dll')):
-                    root = head
+                root = _msys_dir('/'.join(parts[:k]))
+                if root and root == '/'.join(parts[:k]):
                     break
+                root = None
             if root:
                 break
-    return root.replace('\\', '/').rstrip('/') if root else None
+    return root
 
 
 # Commands whose positional arguments are files on this computer, not OP paths.
@@ -969,9 +1013,10 @@ def main():
     if d is None:
         print(why, file=sys.stderr)
         return 2
-    if cmd not in ('reload', 'stop', 'uninstall') and bridge_is_stale(d):
+    stale = cmd not in ('reload', 'stop', 'uninstall') and bridge_is_stale(d)
+    if stale:
         out = reload_bridge(d, timeout)
-        print('touchdesigner-bridge: the bridge in TD was older than touchdesigner_bridge.py: ' +
+        print('touchdesigner-bridge: %s: ' % stale +
               ('reloaded' if out and out['ok'] else 'reload failed, run td.py reload'), file=sys.stderr)
     if cmd == 'shot':
         code, said = shot(d, args[0] if args else None, kw.get('file'), timeout)

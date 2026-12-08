@@ -60,7 +60,7 @@ Choosing the TD:
 
 `td.py` does not update itself. Once an hour at most, a command asks the remote of the clone whether a newer version is out, and if so says how many commits it is behind, their titles, and the `git pull` line to run. Whether to pull is left to you or the agent.
 
-- A TD whose bridge is older than `touchdesigner_bridge.py` on disk is reloaded before the next command: after a pull, and after you edit the file by hand.
+- A TD whose bridge differs from the `touchdesigner_bridge.py` beside `td.py` is reloaded before the next command: after a pull, after you edit the file by hand, and when the .toe loaded an old copy from another folder. The two are compared by content, so it does not matter when TD loaded its copy.
 - Nothing is said when git is missing or the remote does not answer, for example offline.
 - Set `TOUCHDESIGNER_BRIDGE_UPDATE=0` to stop asking.
 
@@ -165,7 +165,7 @@ python3 td.py wait --when 'op("/project1/timer1")["done"].eval() == 1'   # holds
 - `top`, `motion`, `compare`, `sheet`, `panel` and `record` save to the path given with `--file`. Without it, they save under `touchdesigner-bridge/<pid>/img` in the temp folder and return the path.
 - That folder stays after TD closes. Once its TD has been gone for ten minutes, it is removed the next time any TD loads the bridge. Save what you want to keep with `--file`.
 - `shot` and `panel` on macOS need Screen Recording permission for the terminal. On Windows TD takes the picture itself, so they also work over SSH and from WSL.
-- `record` writes Motion JPEG where H.264 is not available, as under a Non-Commercial license, and says why.
+- Where H.264 is not available, as under a Non-Commercial license, `record` writes MPEG-4 into a file named .mp4 and Motion JPEG into a .mov, and says why.
 
 ## Reading cook
 
@@ -201,7 +201,7 @@ It was checked on these:
 - TouchDesigner 2025.33230, macOS
 - TouchDesigner 2023.12600, Windows 11 (from WSL2). OP placement, `shot` and `tests/live.py` were not checked on it.
 
-`panel` and `click` were checked on macOS only, and the handling of Git Bash only with tests that stand in for it.
+`panel` and `click` were checked on macOS and on Windows. Git Bash was used on Windows; that the paths are turned back where `EXEPATH` names Git's `bin` folder was checked only with tests that stand in for Git Bash.
 
 ## Tests
 

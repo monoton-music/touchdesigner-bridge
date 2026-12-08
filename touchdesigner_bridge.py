@@ -17,6 +17,7 @@ import contextlib
 import difflib
 import fnmatch
 import functools
+import hashlib
 import html
 import inspect
 import io
@@ -83,7 +84,22 @@ except Exception:
 _state = sys.modules.setdefault('_touchdesigner_bridge_state', types.SimpleNamespace(gen=0))
 _state.gen += 1
 _gen = _state.gen
-_loaded = time.time()   # td.py reloads a bridge older than its file
+_loaded = time.time()
+
+
+def _source():
+    """The file this bridge was loaded from and the SHA-1 of its content, which td.py compares with the file
+    beside it to reload a bridge that differs. The file is known when the code was compiled with its path
+    (the loader DAT and td.py do so); a bridge pasted as text has none."""
+    path = sys._getframe(1).f_code.co_filename
+    try:
+        with open(path, 'rb') as fp:
+            return path, hashlib.sha1(fp.read()).hexdigest()
+    except (OSError, TypeError, ValueError):
+        return '', None
+
+
+_file, _sha1 = _source()
 _ticks = [0]
 _pending = []  # requests that span several frames (generators)
 
@@ -1040,12 +1056,17 @@ def c_record(path, seconds=3, file=None, codec=None):
         m.par.record.val = True
         yield
         problem = m.errors()
-        if problem and codec == 'h264' and 'mjpa' in codecs:
+        if problem and codec == 'h264' and ('mjpa' in codecs or 'mpeg4' in codecs):
             # H.264 goes through the graphics card's encoder, and a Non-Commercial license may not use it.
             # Without it, fall back to Motion JPEG and say why.
             fell = re.sub(r'^(Error|Warning):\s*|\s*\(/[^()]*\)$', '', problem.strip().splitlines()[-1].strip())
             m.par.record.val = False
-            codec, file = 'mjpa', os.path.splitext(file)[0] + '.mov'
+            # An .mp4 stays an .mp4 with MPEG-4 Part 2, which needs no license; Motion JPEG goes in a .mov.
+            mp4 = os.path.splitext(file)[1].lower() in ('.mp4', '.m4v')
+            if 'mpeg4' in codecs and (mp4 or 'mjpa' not in codecs):
+                codec = 'mpeg4'
+            else:
+                codec, file = 'mjpa', os.path.splitext(file)[0] + '.mov'
             m.par.videocodec.val = codec
             m.par.file.val = file
             yield
@@ -1068,7 +1089,7 @@ def c_record(path, seconds=3, file=None, codec=None):
     return '%s %dx%d  %s s, %d frames (%s fps), %s, %s MB: %s%s' % (
         o.path, o.width, o.height, _num(round(span, 2)), frames, _num(round(frames / _max(span, 1e-6), 1)), codec,
         _num(round(os.path.getsize(file) / 1e6, 1)), file,
-        '\nnote  recorded as Motion JPEG, because H.264 failed: %s' % fell if fell else '')
+        '\nnote  recorded as %s, because H.264 failed: %s' % ('MPEG-4' if codec == 'mpeg4' else 'Motion JPEG', fell) if fell else '')
 
 
 _BARS = ' .:-=+*#%@'
@@ -2411,12 +2432,17 @@ def _panel_values(o):
 def c_click(path, u=0.5, v=0.5, frames=1, right=False):
     """Click a panel COMP as a mouse would: button down at u, v (0 to 1 from the bottom left of the panel),
     held for frames frames, then up. Its callbacks (a Panel Execute DAT, a Button's own) run as they do for a
-    person's click. Reports which panel took the click, the panel values that changed, and errors raised."""
+    person's click. A panel takes a click only where TD draws it; when it is drawn nowhere (no Perform window,
+    no viewer), a floating viewer is opened for the click and closed after. Reports which panel took the
+    click, the panel values while the button was down and after it came up, and errors raised."""
     o = _panel_comp(path)
     try:
         u, v = float(u), float(v)
     except (TypeError, ValueError):
         raise Refused('u and v are numbers from 0 to 1, from the bottom left of the panel: --u 0.5 --v 0.5')
+    if not (0 <= u <= 1 and 0 <= v <= 1):
+        # Outside, no panel takes it, which would read as a panel drawn nowhere.
+        raise Refused('u and v are from 0 to 1, from the bottom left of the panel: %s %s is outside it' % (_num(u), _num(v)))
     try:
         frames = _max(int(frames), 1)
     except (TypeError, ValueError):
@@ -2426,24 +2452,55 @@ def c_click(path, u=0.5, v=0.5, frames=1, right=False):
     errs = (scope.scriptErrors(recurse=True) or '') if hasattr(scope, 'scriptErrors') else ''
     kids = [o] + [c for c in o.findChildren() if getattr(c, 'panel', None) is not None]
     before = dict((c.id, _panel_values(c)) for c in kids)
-    took = []
-    if hasattr(o, 'interactMouse'):
-        o.interactMouse(u, v, **{side: True})
+    during = {}
+    took, opened = [], False
+
+    def taken():
         try:
-            try:
-                took = [i[1].path for i in o.interactStatus() if len(i) > 2 and i[2] == 'touch' and hasattr(i[1], 'path')]
-            except Exception:
-                took = []
+            return [i[1].path for i in o.interactStatus() if len(i) > 2 and i[2] == 'touch' and hasattr(i[1], 'path')]
+        except Exception:
+            return []
+
+    if hasattr(o, 'interactMouse'):
+        down = False
+        try:
+            o.interactMouse(u, v, **{side: True})
+            down = True
+            took = taken()
+            # A panel drawn somewhere reports itself or a child under the point, even over an empty part of
+            # it. Nothing at all means it is drawn nowhere: let go, draw it in a viewer and press again. Not in
+            # Perform mode, where a viewer would cover the show.
+            if not took and _performing() is None:
+                o.interactMouse(u, v, **{side: False})
+                down = False
+                try:
+                    o.interactClear()
+                except Exception:
+                    pass
+                o.openViewer(unique=True, borders=False)
+                opened = True
+                for _ in range(3):
+                    yield
+                o.interactMouse(u, v, **{side: True})
+                down = True
+                took = taken()
             for _ in range(frames):
                 yield
-        finally:
-            # Released whatever happens, so that no button is left held down in TD.
+            during = dict((c.id, _panel_values(c)) for c in kids if getattr(c, 'valid', True))
             o.interactMouse(u, v, **{side: False})
-        yield
-        try:
-            o.interactClear()
-        except Exception:
-            pass
+            down = False
+            yield
+        finally:
+            # Whatever happens (an error, the bridge stopped between frames), no button is left held down
+            # and no viewer opened here is left open.
+            if down:
+                o.interactMouse(u, v, **{side: False})
+            try:
+                o.interactClear()
+            except Exception:
+                pass
+            if opened:
+                o.closeViewer()
     elif hasattr(o, 'click'):
         # Builds without interactMouse: click() does the press and the release at once, and says nothing of
         # which panel took it.
@@ -2455,19 +2512,27 @@ def c_click(path, u=0.5, v=0.5, frames=1, right=False):
     else:
         raise Refused('this build cannot click %s' % o.path)
     yield
-    out = ['clicked %s at u %s v %s with the %s button%s' % (
+    out = ['clicked %s at u %s v %s with the %s button%s%s' % (
         o.path, _num(u), _num(v), side,
         '' if took is None else ': taken by ' + ' '.join(took) if took else
-        ': no panel took the click (u, v outside, or nothing there that takes a click)')]
-    for c in kids:
-        after = _panel_values(c)
-        was = before.get(c.id, {})
-        changed = ['%s %s -> %s' % (n, _num(was.get(n)), _num(x)) for n, x in after.items()
-                   if was.get(n) != x and n not in ('u', 'v', 'inside', 'rollover')]
+        ': no panel took the click (u, v outside, or nothing there that takes a click)',
+        ' (in a viewer opened for the click: the panel is drawn nowhere else)' if opened else '')]
+    for c in [c for c in kids if getattr(c, 'valid', True)]:
+        after, was, held = _panel_values(c), before.get(c.id, {}), during.get(c.id, {})
+        changed = []
+        for n in after:
+            if n in ('u', 'v', 'inside', 'rollover'):
+                continue
+            seq = [was.get(n)] + ([held[n]] if n in held else []) + [after[n]]
+            if len(set(map(str, seq))) > 1:
+                # Down then up: a momentary button goes 0 -> 1 -> 0 and ends where it began.
+                changed.append('%s %s' % (n, ' -> '.join(_num(x) for x in seq)))
         if changed:
             out.append('  %s  %s' % (_rel(c, o) if c is not o else c.name, '  '.join(changed)))
     if len(out) == 1:
-        out.append('  no panel value changed')
+        out.append('  no panel value changed, while the button was down or after')
+    elif during:
+        out.append('  (values: before -> while held down -> after)')
     now = (scope.scriptErrors(recurse=True) or '') if hasattr(scope, 'scriptErrors') else ''
     new = [ln.strip() for ln in now.splitlines() if ln.strip() and ln not in errs]
     out.extend('E %s' % ln for ln in new[:10])
@@ -3056,6 +3121,7 @@ def _tick():
             _write_json(os.path.join(_out, 'alive.json'), {
                 'time': time.time(), 'frame': absTime.frame, 'toe': project.name, 'build': app.build,
                 'pid': os.getpid(), 'bin': getattr(app, 'binFolder', ''), 'loaded': _loaded,
+                'file': _file, 'sha1': _sha1,
                 'folder': getattr(project, 'folder', ''),
             })
     except Exception:

@@ -117,7 +117,7 @@ POPs and instancing
 ## Checking a panel
 
 - `panel COMP` saves a picture of a panel COMP as TD draws it: a floating viewer of the panel's own size is opened, taken and closed. A Parameter COMP shows its values there, which an OP Viewer TOP does not. In Perform mode the picture is of the Perform window.
-- `click COMP --u 0.5 --v 0.5` presses and releases the left mouse button on a panel COMP, `u` and `v` from its bottom left, as a person would: Panel Execute DATs and a Button's own callbacks run. The reply names the panel that took the click, the panel values that changed (`state 0 -> 1`) and any error a callback raised. `--frames N` holds the button down for N frames, `--right` uses the right button.
+- `click COMP --u 0.5 --v 0.5` presses and releases the left mouse button on a panel COMP, `u` and `v` from its bottom left, as a person would: Panel Execute DATs and a Button's own callbacks run. The reply names the panel that took the click, the panel values that changed and any error a callback raised. `--frames N` holds the button down for N frames, `--right` uses the right button. A panel takes a click only where TD draws it; one drawn nowhere (no Perform window, no viewer) is drawn in a floating viewer for the click, which is closed after, and the reply says so. Values read before, while held down and after, so a momentary button reads `state 0 -> 1 -> 0`.
 
 ## Checking movement
 
@@ -135,7 +135,7 @@ python3 td.py motion /project1/out_final --every 4 --size 240 \
 
   Here `k` is 1144.1 (1920 wide, `fov` 80). The `--when` starts the shots once the point is in front of the camera and inside the frame.
 - `trace PATH PAR ... frames=300` follows parameters frame by frame: range, top speed, the hardest jolt, reversals per second, and the shape as a strip of characters. A few reversals a second is natural for a hand-held or vehicle camera; tens is jitter, often a stepped lookup table.
-- `record PATH --seconds 3 --file clip.mp4` writes a movie. A sheet does not show what happens between two shots or the pace of the motion; a movie does. Extract its frames and compare neighbours to find the one frame that jumps.
+- `record PATH --seconds 3 --file clip.mp4` writes a movie, in MPEG-4 where H.264 needs a license that is missing. A sheet does not show what happens between two shots or the pace of the motion; a movie does. Extract its frames and compare neighbours to find the one frame that jumps.
 - Motion that repeats has a seam. Check the frames on both sides of the moment a loop starts over, not only the middle of the loop.
 
 ## Troubleshooting
