@@ -42,6 +42,8 @@ python3 td.py help                  # every command
 
 `td.py open FILE.toe` launches TD and returns once it is connected. When the file is missing, it creates an empty project holding an Execute DAT that loads the bridge (`/local/touchdesigner_bridge`). With `--install`, it adds the same DAT to an existing .toe before opening it. A .toe that holds this DAT connects just by being opened. The file is rewritten with `toeexpand` and `toecollapse`, which ship with TD, and the original is kept as `.bak`.
 
+The DAT holds the path to `touchdesigner_bridge.py`. When the bridge sits in the same git checkout as the .toe, it also holds the path from the project's folder and looks there first, so the pair still connects after the checkout is cloned on another computer. `--relative` writes that path even when the two are not in one checkout. A .toe saved on another computer may name a bridge that is not on this one. `open` says so before it launches TD, and `open --install` points the DAT at this bridge.
+
 To leave the .toe untouched, paste one line into the textport of the running TD (Alt+T, Option+T on macOS). `python3 td.py setup` prints that line with the paths of your machine and copies it to the clipboard.
 
 ```python
@@ -69,7 +71,7 @@ Choosing the TD:
 ### Finding problems
 
 ```bash
-python3 td.py info                           # build, measured fps, skipped frames
+python3 td.py info                           # build, license and what it limits, measured fps, skipped frames
 python3 td.py err                            # errors and warnings; identical messages are grouped with a count
 python3 td.py cook /project1 --n 20          # heaviest cook times first, and totals per COMP
 python3 td.py mem /project1                  # largest memory use first
@@ -97,10 +99,14 @@ python3 td.py top /project1/out1             # saves a PNG, at most 768 on the l
 python3 td.py top /project1/out1 --max 0 --crop 800,400,320,180    # one region at full size (x, y, width, height from the top left)
 python3 td.py look /project1/out1            # the picture as numbers: tones, black and clipped area, hues
 python3 td.py compare /project1/out1 /project1/lv1 opacity=0.5     # the same frame with and without a change, which is then put back
+python3 td.py measure /project1/out1 --above 0.5,0.9               # mean, min and max per channel and the pixels over each level, after a fresh cook
+python3 td.py sheet /project1/out1 --every 2 --count 8             # eight moments, two seconds apart, on one numbered sheet
 python3 td.py motion /project1/out1          # a contact sheet of consecutive frames, and how fast and where things move
 python3 td.py trace /project1/cam ty rz frames=300                 # parameters over time: range, speed, jolts, reversals
 python3 td.py record /project1/out1 --seconds 3 --file clip.mp4    # a few seconds as a movie, to watch the pace
 python3 td.py shot /project1                 # a picture of the TD window, with /project1 framed in the network editor
+python3 td.py panel /project1/controls       # a panel COMP as TD draws it, in a viewer window of its own size
+python3 td.py click /project1/controls/go    # press and release the mouse on a panel; its callbacks run
 ```
 
 ### Changing the network
@@ -141,7 +147,7 @@ What to know before use, such as the workflow, how TD behaves and examples of `b
 - `build` into an empty COMP arranges the OPs along the wiring, from left to right.
 - An OP that another reads, through an expression or a setting such as a material, sits beside it as if wired into it, such as an LFO just left of the OP it drives.
 - In a COMP that already holds others, new OPs go beside the OP they are wired to. Nothing that was there moves, except when an OP is put into an existing wire without room: then everything to its right moves over, and the reply says so.
-- A `py` script's `create()` puts every OP on one spot. After the script, the OPs it made that lie on another are arranged in the same way as `build` arranges what it makes, and the reply says so. OPs the script placed itself without overlap stay where it put them.
+- A `py` script's `create()` puts every OP on one spot. After the script, the OPs it made that lie on another are arranged in the same way as `build` arranges what it makes, and the reply lists each OP that moved, from where to where. OPs the script placed itself without overlap stay where it put them. `py --no-arrange`, or `arrange = False` in the script, leaves every OP where the script put it.
 - `layout` arranges a whole COMP again, so it refuses a COMP that holds OPs someone else placed. Pass `--yes` when the owner asked for it to be tidied.
 - The bridge remembers what it placed only while TD runs.
 
@@ -156,10 +162,10 @@ python3 td.py wait --when 'op("/project1/timer1")["done"].eval() == 1'   # holds
 
 ## Where pictures are saved
 
-- `top`, `motion`, `compare` and `record` save to the path given with `--file`. Without it, they save under `touchdesigner-bridge/<pid>/img` in the temp folder and return the path.
+- `top`, `motion`, `compare`, `sheet`, `panel` and `record` save to the path given with `--file`. Without it, they save under `touchdesigner-bridge/<pid>/img` in the temp folder and return the path.
 - That folder stays after TD closes. Once its TD has been gone for ten minutes, it is removed the next time any TD loads the bridge. Save what you want to keep with `--file`.
-- `shot` on macOS needs Screen Recording permission for the terminal. On Windows TD takes the picture itself, so it also works over SSH and from WSL.
-- `record` writes Motion JPEG where H.264 is not available.
+- `shot` and `panel` on macOS need Screen Recording permission for the terminal. On Windows TD takes the picture itself, so they also work over SSH and from WSL.
+- `record` writes Motion JPEG where H.264 is not available, as under a Non-Commercial license, and says why.
 
 ## Reading cook
 
@@ -172,6 +178,7 @@ python3 td.py wait --when 'op("/project1/timer1")["done"].eval() == 1'   # holds
 The script on the TD side checks a request folder under the temp folder once a frame, runs what it finds on the main thread and writes the result next to it. `td.py` writes a request and waits for the result, which takes one or two frames.
 
 - No port is opened, so other machines cannot reach it, and several TDs do not collide.
+- Output is UTF-8 on every system, so Japanese text in a DAT does not stop it on Windows. In Git Bash, which turns `/project1/...` into `C:/Program Files/Git/project1/...` before Python sees it, the OP paths are turned back; `MSYS_NO_PATHCONV=1` is not needed.
 - Output is kept short: capped lists with the count of what was cut, and near names instead of a traceback when a path or parameter is wrong.
 - Pictures are shrunk by a whole factor, each pixel the mean of a block, so thin lines and grain survive. Alpha is dropped.
 
@@ -193,6 +200,8 @@ It was checked on these:
 - TouchDesigner 2025.32460, Windows 11 (from WSL2)
 - TouchDesigner 2025.33230, macOS
 - TouchDesigner 2023.12600, Windows 11 (from WSL2). OP placement, `shot` and `tests/live.py` were not checked on it.
+
+`panel` and `click` were checked on macOS only, and the handling of Git Bash only with tests that stand in for it.
 
 ## Tests
 

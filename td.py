@@ -6,18 +6,27 @@
   td.py setup                          Print the line to paste into the TD textport and copy it to the clipboard
   td.py status | reload | stop         State of the TD side, reload, stop
   td.py open FILE.toe                  Launch TD and wait until connected. Creates an empty project if FILE is missing
-  td.py open FILE.toe --install        Add the loader DAT to an existing .toe, then open it (original kept as .bak)
+  td.py open FILE.toe --install        Add the loader DAT to an existing .toe, or point the one there at this bridge, then open it
+                                       (original kept as .bak). Says first when a .toe opened as it is will not connect
   td.py install [FILE.toe]             Only add the loader DAT. Without FILE, add it to the running TD (save it yourself)
+                                       The DAT looks first at the path from the project's folder when the bridge is in the
+                                       same git checkout as the .toe, or with --relative; then at this bridge's own path
   td.py uninstall                      Remove the loader DAT from the running TD
 
 Inspect
-  td.py info                           Build, measured fps, skipped frames, OP count
+  td.py info                           Build, license and its limits, measured fps, skipped frames, OP count
   td.py look PATH                      A TOP as numbers: tonal spread, black and clipped area, hues, where the light sits
   td.py motion PATH [--frames 8] [--every 2]   How a TOP moves: change per step, flow speed and direction, evenness; saves a contact sheet
                                        --crop X,Y,W,H looks at one region at full detail; --follow 'EXPR' [--size 240] keeps a moving
                                        thing centred (the expression gives its pixel x, y from the top left at every shot)
   td.py compare TOP TARGET par=value ...   The same frame of a TOP with and without a change: both as numbers, how much differs and where,
                                        and a sheet of A, B and the difference. A flag works too (bypass=1). For a DAT: compare TOP DAT --swap 'OLD' --with 'NEW'
+                                       Every TOP the picture is made from is cooked before each reading; a change that has not shown
+                                       is held for 3 frames before it is called no difference
+  td.py measure TOP [--above 0.5] [--crop X,Y,W,H]   Mean, min and max per channel and the pixels over each level (--above '0.5,0.9'),
+                                       at full resolution, after every TOP it is made from has cooked
+  td.py sheet TOP 'EXPR' 'EXPR' ...    Several moments on one numbered sheet: each shot in the first frame its expression is true, in order
+                                       --every S --count N takes N shots S seconds apart; --cols 4 --max 480 --crop --file
   td.py record PATH [--seconds 3] [--file F] [--codec h264]   Record a TOP to a movie file, to watch the motion as it plays
   td.py trace PATH PAR ... [frames=120]    Follow parameters over time: range, speed, jolts, reversals per second, and their shape
   td.py cook [PATH] [--n 20] [--frames 60] [--type '*TOP'] [--sort gpu]   Heaviest cook times first
@@ -37,6 +46,10 @@ Inspect
                                        (0 keeps every pixel); --crop saves one region, in pixels from the top left
   td.py shot [COMP] [--file F]         Save a picture of the TD window alone. With COMP, the network editor shows that COMP, framed, first:
                                        the network as a person sees it, wires and all
+  td.py panel COMP [--file F]          Save a picture of a panel COMP as TD draws it (a floating viewer at its size, closed after);
+                                       in Perform mode, of the Perform window
+  td.py click COMP [--u 0.5 --v 0.5]   Press and release the mouse on a panel COMP (u, v from its bottom left), as a person would: its
+                                       callbacks run. Says which panel took it and which panel values changed. --right, --frames N held
   td.py wait --when 'EXPR'             Return the frame and the time once a Python expression is true; holds a shell script until then
   td.py conn PATH                      Inputs and outputs
   td.py types [PATTERN]                OP types that can be created
@@ -67,7 +80,8 @@ Change (each one is a single undo step)
   td.py undo
 
   td.py py 'CODE' | py --f FILE | py -   Any Python. Returns result and whatever it prints
-                                       OPs it makes that lie on another are arranged afterwards, as build arranges them
+                                       OPs it makes that lie on another are arranged afterwards, as build arranges them, and the reply
+                                       lists what moved. --no-arrange (or arrange = False in the script) keeps the places it gives
 
 The last name in PATH may use * ? (par, set, flag, rm). Example: td.py par '/project1/noise*' seed
 With several TDs open, choose one with --to (part of the .toe name, or the pid) or the TOUCHDESIGNER_BRIDGE_TO environment variable.
@@ -78,6 +92,8 @@ Every command except py takes --when 'EXPR' [--wait 60]: it runs in the first fr
   and is refused if that does not happen within --wait seconds. The expression sees the same names as py (op, absTime, ...).
   Example: td.py top /project1/out_final --when 'absTime.seconds % 38 > 9' --max 0 --crop 800,400,320,180
 The folder can be changed with the TOUCHDESIGNER_BRIDGE_DIR environment variable.
+Output is UTF-8 on every system. In Git Bash on Windows, OP paths that Git Bash turned into C:/Program Files/Git/...
+are turned back (MSYS_NO_PATHCONV=1 is not needed).
 A git clone says when a newer version is out, checked at most once an hour; TOUCHDESIGNER_BRIDGE_UPDATE=0 turns that off.
 """
 import json
@@ -222,8 +238,8 @@ def reload_bridge(d, timeout):
     return send(d, '.py', setup_line() + "\nresult = 'reloaded'", timeout)
 
 
-def mac_window(pid):
-    """The id of the largest ordinary window of a process on macOS, or None. Standard library only."""
+def mac_windows(pid):
+    """The ordinary windows of a process on macOS that are on screen, as (id, width, height). Standard library only."""
     import ctypes
     import ctypes.util
     V, L = ctypes.c_void_p, ctypes.c_long
@@ -238,28 +254,38 @@ def mac_window(pid):
     cf.CFRelease.argtypes = [V]
     keys = {}
 
-    def num(d, name):
+    def key(name):
         if name not in keys:
             keys[name] = cf.CFStringCreateWithCString(None, name.encode(), 0x08000100)     # UTF-8
-        v = cf.CFDictionaryGetValue(d, keys[name])
+        return keys[name]
+
+    def num(d, name):
+        v = cf.CFDictionaryGetValue(d, key(name))
         out = ctypes.c_double()
         return out.value if v and cf.CFNumberGetValue(v, 13, ctypes.byref(out)) else None  # 13: a double
 
     info = cg.CGWindowListCopyWindowInfo(1, 0)      # the windows on screen
-    best = (0, None)
+    found = []
     for n in range(cf.CFArrayGetCount(info) if info else 0):
         w = cf.CFArrayGetValueAtIndex(info, n)
-        if num(w, 'kCGWindowOwnerPID') != pid or num(w, 'kCGWindowLayer') != 0:
+        # Layer 0 holds ordinary windows; a floating viewer of TD sits a few layers up (3). Menus and the
+        # like sit far higher.
+        if num(w, 'kCGWindowOwnerPID') != pid or not 0 <= (num(w, 'kCGWindowLayer') or 0) <= 8:
             continue
-        b = cf.CFDictionaryGetValue(w, keys.setdefault('kCGWindowBounds', cf.CFStringCreateWithCString(None, b'kCGWindowBounds', 0x08000100)))
-        area = (num(b, 'Width') or 0) * (num(b, 'Height') or 0) if b else 0
-        if area > best[0]:
-            best = (area, int(num(w, 'kCGWindowNumber')))
+        b = cf.CFDictionaryGetValue(w, key('kCGWindowBounds'))
+        found.append((int(num(w, 'kCGWindowNumber')), int(num(b, 'Width') or 0) if b else 0,
+                      int(num(b, 'Height') or 0) if b else 0))
     for k in keys.values():
         cf.CFRelease(k)
     if info:
         cf.CFRelease(info)
-    return best[1]
+    return found
+
+
+def mac_window(pid):
+    """The id of the largest ordinary window of a process on macOS, or None."""
+    found = sorted(mac_windows(pid), key=lambda w: w[1] * w[2])
+    return found[-1][0] if found and found[-1][1] * found[-1][2] > 0 else None
 
 
 def shot(d, comp, file, timeout):
@@ -285,8 +311,42 @@ def shot(d, comp, file, timeout):
     os.makedirs(os.path.dirname(os.path.abspath(file)), exist_ok=True)
     r = subprocess.run(['screencapture', '-x', '-o', '-l', str(wid), file], capture_output=True, text=True)
     if r.returncode or not os.path.exists(file):
-        return 1, 'screencapture failed: %s. The terminal needs Screen Recording permission (System Settings > Privacy & Security)' % (r.stderr.strip() or r.returncode)
+        return 1, 'screencapture failed: %s. The TD window may be on another desktop, or the terminal may lack Screen Recording permission (System Settings > Privacy & Security)' % (r.stderr.strip() or r.returncode)
     return 0, file
+
+
+def panel_mac(d, path, file, timeout):
+    """Save a picture of a panel COMP as TD draws it (macOS): TD opens a floating viewer at the panel's own size,
+    and the picture is of that window alone. In Perform mode it is of the Perform window."""
+    pid = int(os.path.basename(d))
+    before = set(w[0] for w in mac_windows(pid))
+    out = send(d, '.json', json.dumps({'cmd': 'viewer', 'args': [path], 'kw': {}}), timeout)
+    if out is None or not out['ok']:
+        return 1, (out or {}).get('error', 'timeout')
+    perform = out['result'] == 'perform'
+    try:
+        wid, end = None, time.time() + 5
+        while time.time() < end:
+            if perform:
+                wid = mac_window(pid)
+            else:
+                new = sorted((w for w in mac_windows(pid) if w[0] not in before and w[1] * w[2] > 0), key=lambda w: w[1] * w[2])
+                wid = new[-1][0] if new else None
+            if wid is not None:
+                break
+            time.sleep(0.1)
+        if wid is None:
+            return 1, 'the viewer of %s did not appear on screen' % path
+        time.sleep(0.4)     # the viewer draws its first frames after it appears
+        file = file or os.path.join(d, 'img', path.strip('/').replace('/', '_') + '_panel.png')
+        os.makedirs(os.path.dirname(os.path.abspath(file)), exist_ok=True)
+        r = subprocess.run(['screencapture', '-x', '-o', '-l', str(wid), file], capture_output=True, text=True)
+        if r.returncode or not os.path.exists(file):
+            return 1, 'screencapture failed: %s. The TD window may be on another desktop, or the terminal may lack Screen Recording permission (System Settings > Privacy & Security)' % (r.stderr.strip() or r.returncode)
+        return 0, ('Perform mode is on: the Perform window: %s' if perform else '%s') % file
+    finally:
+        if not perform:
+            send(d, '.json', json.dumps({'cmd': 'viewer', 'args': [path], 'kw': {'close': True}}), timeout)
 
 
 def to_td(path):
@@ -388,22 +448,71 @@ def bin_for(file, bin_dir, bins=None):
 LOADER = 'local/touchdesigner_bridge'
 
 
-def loader_text():
-    """Contents of the Execute DAT that loads the bridge when the project starts."""
+def _repo_of(path):
+    """The top folder of the git checkout that holds path, or None."""
+    d = os.path.realpath(path)
+    while True:
+        if os.path.exists(os.path.join(d, '.git')):
+            return d
+        up = os.path.dirname(d)
+        if up == d:
+            return None
+        d = up
+
+
+def bridge_relative(toe_dir, force=False):
+    """The path of touchdesigner_bridge.py as seen from the folder of a .toe, with forward slashes, for the
+    loader DAT to look in first. Given when asked for (force), or when the bridge and the project sit in the
+    same git checkout, so the pair still finds each other on another computer. None otherwise, and when the
+    two are on different drives."""
+    if not force and (_repo_of(toe_dir) is None or _repo_of(toe_dir) != _repo_of(HERE)):
+        return None
+    bridge, folder = os.path.realpath(os.path.join(HERE, 'touchdesigner_bridge.py')), os.path.realpath(toe_dir)
+    if IS_WSL:
+        # TD reads the path on Windows, where /mnt/c and /mnt/d are separate drives and the WSL file system is
+        # another one again: a path that climbs from one to the other means nothing there.
+        top = lambda p: p.split('/')[2].lower() if p.startswith('/mnt/') and len(p.split('/')) > 2 else None
+        if top(bridge) is None or top(bridge) != top(folder):
+            return None
+    try:
+        return os.path.relpath(bridge, folder).replace(os.sep, '/')
+    except ValueError:
+        return None
+
+
+def _literal(path):
+    """A path as a Python string literal: raw, which reads best, unless the path holds a quote."""
+    return "r'%s'" % path if "'" not in path and not path.endswith('\\') else repr(path)
+
+
+def loader_text(rel=None):
+    """Contents of the Execute DAT that loads the bridge when the project starts. It looks at the path relative
+    to the project's folder first (rel, when given) and then at this bridge's own path, and says in the
+    textport where it looked when neither is there."""
+    paths = (["os.path.join(project.folder, %s)" % _literal(rel)] if rel else []) + \
+        [_literal(to_td(os.path.join(HERE, 'touchdesigner_bridge.py')))]
     return ("# touchdesigner-bridge. Loads the bridge when the project starts. Remove with: td.py uninstall\n"
             "def onStart():\n"
-            "\tpath = r'%s'\n"
+            "\timport os\n"
+            "\tpaths = [%s]\n"
+            "\tfor path in paths:\n"
+            "\t\tif os.path.isfile(path):\n"
+            "\t\t\tbreak\n"
+            "\telse:\n"
+            "\t\tprint('touchdesigner-bridge: touchdesigner_bridge.py is not at ' + ' or '.join(paths) + '. To point "
+            "this DAT at the bridge, close TD and run: td.py open THIS.toe --install')\n"
+            "\t\treturn\n"
             "\ttry:\n"
             "\t\twith open(path, encoding='utf-8') as f:\n"
             "\t\t\texec(compile(f.read(), path, 'exec'), dict(globals()))\n"
             "\texcept Exception as e:\n"
             "\t\tprint('touchdesigner-bridge:', e)\n"
-            "\treturn\n") % to_td(os.path.join(HERE, 'touchdesigner_bridge.py'))
+            "\treturn\n") % ', '.join(paths)
 
 
-def loader_files():
+def loader_files(rel=None):
     """The three files of the loader DAT inside an expanded .toe. The format follows toeexpand output."""
-    text = loader_text().encode('utf-8')
+    text = loader_text(rel).encode('utf-8')
     head = b'2\n' + bytes.fromhex('2a000000' + '01000000' * 4 + '02') + len(text).to_bytes(4, 'big')
     return [
         (LOADER + '.n', b'DAT:execute\ntile 0 0 130 90\nflags =  parlanguage 0\nend\n'),
@@ -412,12 +521,34 @@ def loader_files():
     ]
 
 
-def toe_with_loader(base, file, bin_dir):
-    """Put the loader DAT into file. If file is missing, create an empty project. TD need not be running.
+def loader_paths(text, toe_dir):
+    """Where the text of a loader DAT looks for the bridge, as paths on this computer: a path relative to the
+    project's folder is joined to toe_dir. Returns (as written, as seen here) pairs."""
+    import ast
+    out = []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return out
+    inside = set()
+    for node in ast.walk(tree):
+        # os.path.join(project.folder, '...') holds a path from the project's folder.
+        if isinstance(node, ast.Call) and len(node.args) == 2 and isinstance(node.args[0], ast.Attribute) \
+                and node.args[0].attr == 'folder':
+            arg = node.args[1]
+            value = getattr(arg, 'value', getattr(arg, 's', None))
+            if isinstance(value, str):
+                inside.add(id(arg))
+                out.append((value, os.path.normpath(os.path.join(toe_dir, value))))
+    for node in ast.walk(tree):
+        value = getattr(node, 'value', getattr(node, 's', None)) if type(node).__name__ in ('Constant', 'Str') else None
+        if isinstance(value, str) and id(node) not in inside and value.lower().endswith('.py'):
+            out.append((value, from_td(value)))
+    return out
 
-    Uses toeexpand and toecollapse, which ship with TD. The original file is kept as .bak.
-    Returns 'created', 'installed' or 'already'.
-    """
+
+def _expanded(base, file, bin_dir):
+    """Expand a .toe into a work folder. Returns (work folder, run a tool there, toc lines)."""
     import shutil
     work = os.path.join(base, 'work-%d' % os.getpid())
     shutil.rmtree(work, ignore_errors=True)
@@ -427,23 +558,78 @@ def toe_with_loader(base, file, bin_dir):
         exe = os.path.join(bin_dir, name + ('' if sys.platform == 'darwin' else '.exe'))
         r = subprocess.run([exe, 'p.toe'], cwd=work, capture_output=True, text=True)
         return r.stdout + r.stderr
+    lines = None
+    if os.path.exists(file):
+        shutil.copyfile(file, os.path.join(work, 'p.toe'))
+        said = tool('toeexpand')
+        toc = os.path.join(work, 'p.toe.toc')
+        if not os.path.exists(toc):
+            shutil.rmtree(work, ignore_errors=True)
+            raise RuntimeError('toeexpand failed: ' + said.strip())
+        with open(toc, newline='') as fp:
+            lines = fp.read().split('\n')
+    return work, tool, lines
 
+
+def _loader_text_in(work):
+    """The text of the loader DAT in an expanded .toe, without the binary header in front of it. An empty DAT
+    has no text file."""
+    try:
+        with open(os.path.join(work, 'p.toe.dir', LOADER + '.text'), 'rb') as fp:
+            text = fp.read().decode('utf-8', 'replace')
+    except FileNotFoundError:
+        return ''
+    at = text.find('# touchdesigner-bridge')
+    return text[at:] if at >= 0 else text
+
+
+def loader_state(base, file, bin_dir):
+    """Whether an existing .toe will connect when opened: ('none', []) without the loader DAT, ('ok', paths)
+    when one of the paths it looks at holds the bridge here, ('stale', paths) when none does. paths are
+    (as written, as seen here) pairs."""
+    import shutil
+    work, _, lines = _expanded(base, file, bin_dir)
+    try:
+        if LOADER + '.n' not in lines:
+            return 'none', []
+        # From the real folder: TD follows a link in the project's path before it climbs with ..
+        paths = loader_paths(_loader_text_in(work), os.path.realpath(os.path.dirname(os.path.abspath(file))))
+        return ('ok' if [1 for _, here in paths if os.path.isfile(here)] else 'stale'), paths
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def toe_with_loader(base, file, bin_dir, relative=False):
+    """Put the loader DAT into file, or point the one there at this bridge. If file is missing, create an empty
+    project. TD need not be running. relative writes the path from the project's folder even when the two are
+    not in one git checkout.
+
+    Uses toeexpand and toecollapse, which ship with TD. The original file is kept as .bak.
+    Returns (what was done, the paths the DAT looked at before), what was done being 'created', 'installed',
+    'updated' or 'already'.
+    """
+    import shutil
+    rel = bridge_relative(os.path.dirname(os.path.abspath(file)), relative)
+    files = loader_files(rel)
+    work, tool, lines = _expanded(base, file, bin_dir)
     try:
         tree, toc = os.path.join(work, 'p.toe.dir'), os.path.join(work, 'p.toe.toc')
-        if os.path.exists(file):
-            shutil.copyfile(file, os.path.join(work, 'p.toe'))
-            said = tool('toeexpand')
-            if not os.path.exists(toc):
-                raise RuntimeError('toeexpand failed: ' + said.strip())
-            with open(toc, newline='') as fp:
-                lines = fp.read().split('\n')
+        was = []
+        if lines is not None:
             if LOADER + '.n' in lines:
-                return 'already'
-            # Add at the end of the /local entries. A child listed before its parent cannot be read.
-            at = max(i for i, x in enumerate(lines) if x.startswith('local.') or x.startswith('local/'))
-            lines[at + 1:at + 1] = [n for n, _ in loader_files()]
+                old = _loader_text_in(work)
+                if old == loader_text(rel):
+                    return 'already', loader_paths(old, os.path.realpath(os.path.dirname(os.path.abspath(file))))
+                was = loader_paths(old, os.path.realpath(os.path.dirname(os.path.abspath(file))))
+                if LOADER + '.text' not in lines:
+                    lines.insert(lines.index(LOADER + '.n') + 1, LOADER + '.text')
+                result = 'updated'
+            else:
+                # Add at the end of the /local entries. A child listed before its parent cannot be read.
+                at = max(i for i, x in enumerate(lines) if x.startswith('local.') or x.startswith('local/'))
+                lines[at + 1:at + 1] = [n for n, _ in files]
+                result = 'installed'
             os.remove(os.path.join(work, 'p.toe'))
-            result = 'installed'
         else:
             os.makedirs(tree)
             for name, body in (('.start', b'cookrate 60\nrealtime on\n'),
@@ -451,10 +637,12 @@ def toe_with_loader(base, file, bin_dir):
                                ('local.n', b'COMP:base\ntile -200 -175 160 130\nflags =  viewer 1 parlanguage 0\nend\n')):
                 with open(os.path.join(tree, name), 'wb') as fp:
                     fp.write(body)
-            lines = ['.start', 'project1.n', 'local.n'] + [n for n, _ in loader_files()] + ['']
+            lines = ['.start', 'project1.n', 'local.n'] + [n for n, _ in files] + ['']
             result = 'created'
         os.makedirs(os.path.join(tree, 'local'), exist_ok=True)
-        for name, body in loader_files():
+        for name, body in files:
+            if result == 'updated' and not name.endswith('.text'):
+                continue        # the DAT stays where its owner put it; only what it loads changes
             with open(os.path.join(tree, name), 'wb') as fp:
                 fp.write(body)
         with open(toc, 'w', newline='') as fp:
@@ -462,10 +650,10 @@ def toe_with_loader(base, file, bin_dir):
         said = tool('toecollapse')
         if not os.path.exists(os.path.join(work, 'p.toe')):
             raise RuntimeError('toecollapse failed: ' + said.strip())
-        if result == 'installed':
+        if result in ('installed', 'updated'):
             shutil.copyfile(file, file + '.bak')
         shutil.copyfile(os.path.join(work, 'p.toe'), file)
-        return result
+        return result, was
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -539,6 +727,10 @@ def pick(base, to=None):
     return None, 'multiple TDs. choose with --to: ' + ', '.join('%s (pid %s)' % (a['toe'], a.get('pid')) for d, a in found)
 
 
+# Options that never take a value, so that the argument after one stays positional: py --no-arrange 'CODE'.
+SWITCHES = ('no-arrange', 'relative', 'install', 'yes', 'deep', 'all', 'pos', 'right')
+
+
 def parse(argv):
     """Split positional arguments from --key value. Values are read as JSON when they parse."""
     def val(s):
@@ -550,7 +742,7 @@ def parse(argv):
     while i < len(argv):
         a = argv[i]
         if a.startswith('--') and len(a) > 2:
-            if i + 1 < len(argv) and not argv[i + 1].startswith('--'):
+            if a[2:] not in SWITCHES and i + 1 < len(argv) and not argv[i + 1].startswith('--'):
                 kw[a[2:]] = val(argv[i + 1])
                 i += 2
             else:
@@ -599,8 +791,81 @@ def send(d, ext, body, timeout):
     return None
 
 
+def utf8_stdio():
+    """Read and write UTF-8 whatever the console's code page. On Windows Python otherwise writes cp1252 (or the
+    local code page) and stops with UnicodeEncodeError at the first Japanese comment in a DAT, and reads a
+    script piped to py - in that code page too."""
+    for stream in (sys.stdout, sys.stderr, sys.stdin):
+        try:
+            stream.reconfigure(encoding='utf-8', errors='replace' if stream is not sys.stdin else 'strict')
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def msys_root(argv=()):
+    """The Windows folder that a POSIX path starting with / is turned into by Git Bash (MSYS), with forward
+    slashes, or None outside Git Bash. Git Bash rewrites every argument that looks like a POSIX path before
+    Python sees it, so /project1/noise1 arrives as C:/Program Files/Git/project1/noise1. Found from what Git
+    Bash sets, or failing that from an argument that starts inside a folder holding usr/bin/msys-2.0.dll."""
+    if os.name != 'nt':
+        return None
+    root = os.environ.get('EXEPATH')
+    if not root and os.environ.get('MSYSTEM'):
+        try:
+            root = subprocess.run(['cygpath', '-m', '/'], capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            root = None
+    if not root:
+        for a in argv:
+            m = re.match(r'^(?:[^=]*=)?([A-Za-z]:[\\/].*)$', a)
+            parts = re.split(r'[\\/]', m.group(1)) if m else []
+            for k in range(2, len(parts) + 1):
+                head = '/'.join(parts[:k])
+                if os.path.isfile(os.path.join(head, 'usr', 'bin', 'msys-2.0.dll')):
+                    root = head
+                    break
+            if root:
+                break
+    return root.replace('\\', '/').rstrip('/') if root else None
+
+
+# Commands whose positional arguments are files on this computer, not OP paths.
+FILE_ARGS = ('open', 'install', 'guide', 'setup')
+
+
+def undo_msys(argv, root):
+    """Turn arguments Git Bash rewrote back into the OP paths that were typed: the whole argument, or the value
+    after name= (Git Bash rewrites that part too). Options (--file F) are left alone, being files."""
+    if not root or not argv or argv[0] in FILE_ARGS:
+        return argv
+    pre = root.lower() + '/'
+    out, skip = [argv[0]], False
+    for a in argv[1:]:
+        if skip:
+            out.append(a)
+            skip = False
+            continue
+        if a.startswith('--'):
+            skip = a[2:] in ('file', 'f')
+            out.append(a)
+            continue
+        head, eq, tail = a.partition('=') if '=' in a and not a.replace('\\', '/').lower().startswith(pre) else ('', '', a)
+        t = tail.replace('\\', '/')
+        if t.lower() == root.lower() or t.lower() == pre[:-1]:
+            tail = '/'
+        elif t.lower().startswith(pre):
+            tail = '/' + t[len(pre):]
+        out.append(head + eq + tail)
+    return out
+
+
+def _max_shots(args):
+    return max(len(args) - 1, 1)
+
+
 def main():
-    argv = sys.argv[1:]
+    utf8_stdio()
+    argv = undo_msys(sys.argv[1:], msys_root(sys.argv[1:]))
     said = newer_version()
     if said:
         print(said, file=sys.stderr)
@@ -644,17 +909,40 @@ def main():
         if bin_dir is None:
             print('TouchDesigner not found. Set TOUCHDESIGNER_BIN to its bin folder.', file=sys.stderr)
             return 2
-        if cmd == 'open' and os.path.exists(file) and not kw.get('install'):
-            state = 'kept'
-        else:
-            try:
-                state = toe_with_loader(base, file, bin_dir)
-            except (RuntimeError, OSError) as e:
-                print(e, file=sys.stderr)
-                return 1
-        if cmd == 'install':
+        state, was = 'kept', []
+        try:
+            if cmd == 'open' and os.path.exists(file) and not kw.get('install'):
+                # Opened as it is. Say first when it will not connect, rather than after the wait. A file the
+                # tools cannot read is still opened: TD may read what toeexpand of this build cannot.
+                try:
+                    looked, was = loader_state(base, file, bin_dir)
+                except (RuntimeError, OSError) as e:
+                    print('note  could not look for the loader DAT in %s (%s); opening it anyway' % (file, e), file=sys.stderr)
+                    looked, was = 'unknown', []
+                if looked == 'none':
+                    print('note  %s has no loader DAT, so TD will open without the bridge. Close TD and run '
+                          'td.py open %s --install (the original is kept as .bak), or paste the line from td.py setup '
+                          'into its textport' % (file, file), file=sys.stderr)
+                elif looked == 'stale':
+                    print('note  the loader DAT in %s looks for the bridge at %s, and it is not there on this '
+                          'computer. Close TD and run td.py open %s --install to point it at %s (the original is kept '
+                          'as .bak)' % (file, ' and '.join(w for w, _ in was), file, os.path.join(HERE, 'touchdesigner_bridge.py')),
+                          file=sys.stderr)
+                state = 'kept ' + looked
+            else:
+                state, was = toe_with_loader(base, file, bin_dir, relative=bool(kw.get('relative')))
+        except (RuntimeError, OSError) as e:
+            print(e, file=sys.stderr)
+            return 1
+        said_paths = ' and '.join(w for w, _ in was)
+        if state == 'updated':
+            print('pointed the loader DAT in %s at this bridge%s. it looked at %s before. the original is kept as .bak'
+                  % (file, '' if not bridge_relative(os.path.dirname(os.path.abspath(file)), bool(kw.get('relative')))
+                     else ', by its path from the project folder first', said_paths))
+        elif cmd == 'install':
             print({'created': 'created %s', 'already': 'already installed: %s',
                    'installed': 'installed into %s. the original is kept as .bak'}[state] % file)
+        if cmd == 'install':
             return 0
         bin_dir, said = bin_for(file, bin_dir)
         if bin_dir is None:
@@ -671,8 +959,11 @@ def main():
                     print('running: %s build %s pid %s' % (a['toe'], a['build'], a.get('pid')))
                     return 0
             time.sleep(0.3)
-        print('Launched, but no response. If this .toe has no loader DAT, close TD and add it with '
-              'td.py open FILE.toe --install (the original is kept as .bak).', file=sys.stderr)
+        if state in ('kept none', 'kept stale'):
+            print('Launched, but no response, for the reason given above.', file=sys.stderr)
+        else:
+            print('Launched, but no response. Look in the TD textport for a line from touchdesigner-bridge: it says '
+                  'why the bridge did not load.', file=sys.stderr)
         return 3
     d, why = pick(base, kw.pop('to', os.environ.get('TOUCHDESIGNER_BRIDGE_TO')))
     if d is None:
@@ -686,6 +977,19 @@ def main():
         code, said = shot(d, args[0] if args else None, kw.get('file'), timeout)
         print(said, file=sys.stderr if code else sys.stdout)
         return code
+    if cmd == 'panel' and sys.platform == 'darwin':
+        if not args:
+            print('usage: td.py panel PATH [--file F]', file=sys.stderr)
+            return 2
+        if 'when' in kw:
+            # The picture is taken here, so the moment is waited for first, inside TD, as --when does.
+            out = send(d, '.json', json.dumps({'cmd': 'wait', 'args': [], 'kw': {'when': kw['when'], 'wait': kw.get('wait', 60)}}), timeout)
+            if out is None or not out['ok']:
+                print((out or {}).get('error', 'timeout'), file=sys.stderr)
+                return 1
+        code, said = panel_mac(d, args[0], kw.get('file'), timeout)
+        print(said, file=sys.stderr if code else sys.stdout)
+        return code
     if cmd == 'py':
         if 'f' in kw:
             with open(kw['f'], encoding='utf-8') as fp:
@@ -697,15 +1001,28 @@ def main():
         else:
             print('no code', file=sys.stderr)
             return 2
-        out = send(d, '.py', code, timeout)
+        if kw.get('no-arrange'):
+            # With an option, py goes as a JSON request; plain py stays a .py file, which older bridges read.
+            out = send(d, '.json', json.dumps({'cmd': 'py', 'args': [code], 'kw': {'arrange': False}}), timeout)
+        else:
+            out = send(d, '.py', code, timeout)
     else:
         if cmd == 'install':
-            args = [loader_text()]
-        if cmd in ('compare', 'record') and isinstance(kw.get('file'), str):
+            # The running TD knows its project folder, which gives the path from there to this bridge.
+            folder = from_td(dict(instances(base)).get(d, {}).get('folder') or '')
+            args = [loader_text(bridge_relative(folder, bool(kw.pop('relative', False))) if folder else None)]
+        if cmd in ('compare', 'record', 'sheet', 'panel') and isinstance(kw.get('file'), str):
             kw['file'] = to_td(kw['file'])       # TD writes the file, so give it a path it can see
         if cmd == 'record':
             try:
                 timeout += float(kw.get('seconds', 3))
+            except (TypeError, ValueError):
+                pass
+        if cmd == 'sheet':
+            # Each shot may wait for its moment.
+            try:
+                timeout += max(0.0, float(kw['every']) * int(kw.get('count', 8)) if 'every' in kw
+                               else float(kw.get('wait', 60)) * _max_shots(args))
             except (TypeError, ValueError):
                 pass
         if cmd in ('set', 'flag', 'new', 'knob', 'trace', 'box', 'compare'):

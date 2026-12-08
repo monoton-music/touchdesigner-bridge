@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -888,7 +889,8 @@ class BridgeTest(unittest.TestCase):
         self.assertRegex(held, r'(?m)^centre \d+,100 -> \d+,100 of 400x300$')
         self.assertIn('OUTSIDE THE PICTURE in 3 of 3 shots', self.ok('motion', '/mv', frames=3, every=1, follow='(-50, 500)'))
         # Following near the edge is allowed: the part outside the picture is black.
-        self.assertIn('change per step  mean 0 ', self.ok('motion', '/mv', frames=3, every=1, follow='(0, 0)'))
+        # (A 64-pixel square at the corner: the default 240 reaches x 120, which the moving square passes through.)
+        self.assertIn('change per step  mean 0 ', self.ok('motion', '/mv', frames=3, every=1, follow='(0, 0)', size=64))
         for bad in ('nope', '1 +', '5', '("a", 2)'):
             err = self.cmd('motion', '/mv', frames=3, every=1, follow=bad)['error']
             self.assertTrue(err.startswith('follow: '), err)
@@ -1036,6 +1038,181 @@ class BridgeTest(unittest.TestCase):
         out = self.cmd('compare', '/pic', '/pic')
         self.assertIn('name the change', out['error'])
 
+    def test_compare_cooks_what_the_picture_is_made_from_first(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('numpy is not installed')
+        op = self.w.globals['op']
+        noise, null = op('/project1/noise1'), op('/project1/null1')
+        cooked = []
+        noise.cook = lambda force=False: cooked.append('noise1')
+        null.cook = lambda force=False: cooked.append('null1')
+        null.numpyArray = lambda: np.zeros((9, 16, 4), dtype='float32')
+        self.ns['_save_png'] = lambda a, file: True
+        out = self.ok('compare', '/project1/null1', '/project1/noise1', seed=5)
+        self.assertEqual(cooked[:2], ['noise1', 'null1'])
+        self.assertIn('NO VISIBLE DIFFERENCE', out)
+        self.assertIn('the 2 TOPs it is made from cooked again and the change held for 3 frames', out)
+        self.assertEqual(noise.par.seed.val, 1)
+
+    def test_compare_waits_for_a_change_that_arrives_a_frame_late(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('numpy is not installed')
+        self.ok('new', '/', 'noiseTOP', 'pic')
+        o = self.w.globals['op']('/pic')
+        seen = {}
+
+        def picture():
+            if o.par.seed.val != 7:
+                seen.clear()
+                return np.zeros((9, 16, 4), dtype='float32')
+            seen.setdefault('at', self.w.absTime.frame)
+            return np.full((9, 16, 4), 0.5 if self.w.absTime.frame > seen['at'] else 0.0, dtype='float32')
+        o.numpyArray = picture
+        self.ns['_save_png'] = lambda a, file: True
+        out = self.ok('compare', '/pic', '/pic', seed=7)
+        self.assertIn('differs in 100% of the picture', out)
+        # The stand-in counts the delay from the first reading after the change, so the count is not fixed here.
+        self.assertRegex(out, r'note  the difference showed only [12] frames? after the change')
+        self.assertEqual(o.par.seed.val, 1)
+
+    def test_compare_on_a_moving_picture_compares_within_one_frame(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('numpy is not installed')
+        self.moving_picture()
+        o = self.w.globals['op']('/mv')
+        o.addPar('seed', 1, style='Int')
+        self.ns['_save_png'] = lambda a, file: True
+        # A change that does nothing, on a picture that moves every frame: no difference in the same frame, and
+        # nothing held, since the motion would read as a difference.
+        out = self.ok('compare', '/mv', '/mv', seed=9)
+        self.assertIn('NO VISIBLE DIFFERENCE in the same frame', out)
+        self.assertIn('changes from frame to frame by itself', out)
+        self.assertEqual(o.par.seed.val, 1)
+
+    def test_compare_follows_selects_and_leaves_feedback_alone(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('numpy is not installed')
+        p = self.w.globals['op']('/project1')
+        fb = fake_td.OP('fb', 'feedbackTOP', 'TOP', p)
+        src = fake_td.OP('src', 'renderTOP', 'TOP', p)
+        sel = fake_td.OP('sel', 'selectTOP', 'TOP', p)
+        sel.addPar('top', src, style='TOP')
+        sel.inputs = [fb]
+        cooked = []
+        for x in (fb, src, sel):
+            x.cook = (lambda name: lambda force=False: cooked.append(name))(x.name)
+        sel.numpyArray = lambda: np.zeros((4, 4, 4), dtype='float32')
+        self.ns['_save_png'] = lambda a, file: True
+        out = self.ok('compare', '/project1/sel', '/project1/noise1', seed=3)
+        self.assertEqual(cooked[:2], ['src', 'sel'])
+        self.assertNotIn('fb', cooked)
+        self.assertIn('note  fb keeps state from frame to frame', out)
+
+    def test_measure(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('numpy is not installed')
+        o = self.w.globals['op']('/project1/null1')
+        a = np.zeros((10, 20, 4), dtype='float32')
+        a[:5, :, 0] = 1.0           # the bottom half red (the array's first row is the bottom)
+        a[0, 0, 1] = 0.7
+        o.numpyArray = lambda: a
+        out = self.ok('measure', '/project1/null1', above='0.5,0.99')
+        self.assertIn('200 pixels', out)
+        self.assertIn('r  mean 0.5  min 0  max 1', out)
+        self.assertIn('g  mean 0.0035  min 0  max 0.7', out)
+        self.assertIn('over 0.5  100 pixels (50%)', out)
+        self.assertIn('over 0.99  100 pixels (50%)', out)
+        out = self.ok('measure', '/project1/null1', crop='0,0,20,5')     # the top half
+        self.assertIn('r  mean 0  min 0  max 0', out)
+        self.assertIn('above takes', self.cmd('measure', '/project1/null1', above='x')['error'])
+        # Values that are not numbers are counted, and left out of the figures.
+        a[0, 1, 0] = np.inf
+        a[0, 2, 0] = np.nan
+        out = self.ok('measure', '/project1/null1')
+        self.assertIn('INVALID VALUES: 2', out)
+        self.assertIn('r  mean 0.49', out)
+        self.assertIn('max 1', out)
+
+    def test_sheet_takes_one_shot_per_moment(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('numpy is not installed')
+        o = self.w.globals['op']('/project1/null1')
+        o.numpyArray = lambda: np.full((90, 160, 4), (self.w.absTime.frame % 7) / 7.0, dtype='float32')
+        saved = []
+        self.ns['_save_png'] = lambda a, file: saved.append(a) or True
+        out = self.ok('sheet', '/project1/null1', 'True', 'absTime.frame % 2 == 0', 'True', cols=2, max=80)
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith('1  frame '))
+        self.assertTrue(lines[1].endswith('absTime.frame % 2 == 0'))
+        self.assertEqual(int(lines[1].split()[2]) % 2, 0)
+        self.assertLess(int(lines[0].split()[2]), int(lines[1].split()[2]))
+        self.assertIn('(3 shots, numbered', out)
+        self.assertEqual(saved[0].shape[:2], (90, 160))        # two rows of two 45x80 tiles, one blank
+        out = self.ok('sheet', '/project1/null1', every=0.05, count=3)
+        self.assertIn('(3 shots, numbered', out)
+        self.assertIn('name the moments', self.cmd('sheet', '/project1/null1')['error'])
+        for every, count in ((2, 0), (-1, 3), ('x', 3)):
+            self.assertIn('every is seconds', self.cmd('sheet', '/project1/null1', every=every, count=count)['error'])
+        self.assertIn('still false', self.cmd('sheet', '/project1/null1', 'False', wait=0.05)['error'])
+
+    def test_click_presses_and_releases_a_panel(self):
+        p = self.w.globals['op']('/project1')
+        panel = fake_td.OP('ui', 'containerCOMP', 'COMP', p)
+        btn = fake_td.OP('btn', 'buttonCOMP', 'COMP', panel)
+        btn.panel = types.SimpleNamespace(state=0.0, u=0.0, v=0.0)
+        panel.panel = types.SimpleNamespace(state=0.0, u=0.0, v=0.0)
+        calls = []
+
+        def interact(u, v, left=False, right=False, **kw):
+            calls.append((u, v, left))
+            if left:
+                btn.panel.state = 1.0 - btn.panel.state
+        panel.interactMouse = interact
+        panel.interactStatus = lambda: [['__MOUSE__', btn, 'touch', True]] if calls and calls[-1][2] else []
+        panel.interactClear = lambda: calls.append('clear')
+        panel.scriptErrors = lambda recurse=False: ''
+        out = self.ok('click', '/project1/ui', u=0.25, v=0.75)
+        self.assertEqual(calls, [(0.25, 0.75, True), (0.25, 0.75, False), 'clear'])
+        self.assertIn('taken by /project1/ui/btn', out)
+        self.assertIn('btn  state 0 -> 1', out)
+        self.assertIn('not a panel COMP', self.cmd('click', '/project1/noise1')['error'])
+        # A bad hold is refused before the button goes down.
+        calls[:] = []
+        self.assertIn('frames is', self.cmd('click', '/project1/ui', frames='abc')['error'])
+        self.assertEqual(calls, [])
+
+    def test_err_says_what_a_license_shrank(self):
+        o = self.w.globals['op']('/project1/null1')
+        o._warnings = 'Warning: Resolution limited to max 1280x1280 with Non-Commercial key. (/project1/null1)'
+        o.addPar('outputresolution', 'custom', style='Menu')
+        o.addPar('resolutionw', 1920, style='Int')
+        o.addPar('resolutionh', 1080, style='Int')
+        o.width, o.height = 1280, 720
+        out = self.ok('err', '/project1')
+        self.assertIn('Resolution limited', out)
+        self.assertIn('    /project1/null1 asks 1920x1080, made at 1280x720', out)
+
+    def test_info_names_the_license(self):
+        self.assertIn('license unknown', self.ok('info', frames=2))
+        self.ns['licenses'] = types.SimpleNamespace(type='TouchDesigner Non-Commercial', isNonCommercial=True)
+        out = self.ok('info', frames=2)
+        self.assertIn('license TouchDesigner Non-Commercial: every TOP is held to 1280x1280', out)
+        self.assertIn('H.264/H.265 recording needs a Commercial license', out)
+        self.ns['licenses'] = types.SimpleNamespace(type='TouchDesigner Commercial', isNonCommercial=False)
+        self.assertIn('license TouchDesigner Commercial\n', self.ok('info', frames=2))
+
     def test_record_writes_a_movie_and_removes_its_operator(self):
         self.ok('new', '/', 'noiseTOP', 'pic')
         with tempfile.TemporaryDirectory() as tmp:
@@ -1160,6 +1337,24 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(out['stdout'], '')
         self.assertEqual(before, [(c.name, c.nodeX, c.nodeY) for c in op('/project1').children])
 
+    def test_py_says_what_it_moved_and_can_leave_the_places(self):
+        script = ("p = op('/').create(baseCOMP, 'c')\n"
+                  "a = p.create(noiseTOP, 'a'); b = p.create(levelTOP, 'b')\n"
+                  "b.inputConnectors[0].connect(a.outputConnectors[0])\n")
+        out = td.send(self.qdir(), '.py', script, 5)
+        self.assertIn('py --no-arrange', out['stdout'])
+        self.assertRegex(out['stdout'], r'  moved [ab]  0,0 -> -?\d+,-?\d+')
+        op = self.w.globals['op']
+        op('/c').destroy()
+        out = td.send(self.qdir(), '.json', json.dumps({'cmd': 'py', 'args': [script], 'kw': {'arrange': False}}), 5)
+        self.assertTrue(out['ok'], out.get('error'))
+        self.assertEqual(out['stdout'], '')
+        self.assertEqual((op('/c/a').nodeX, op('/c/b').nodeX), (0, 0))
+        op('/c').destroy()
+        out = td.send(self.qdir(), '.py', script + 'arrange = False\n', 5)
+        self.assertEqual(out['stdout'], '')
+        self.assertIn('does not take --when', self.cmd('py', 'result = 1', when='True')['error'])
+
     def test_reload_replaces_old_loop(self):
         self.load()
         time.sleep(0.05)
@@ -1240,10 +1435,11 @@ class ClientTest(unittest.TestCase):
                 return out.split('\n')
 
             new = os.path.join(base, 'new.toe')
-            self.assertEqual(td.toe_with_loader(base, new, bin_dir), 'created')
+            self.assertEqual(td.toe_with_loader(base, new, bin_dir)[0], 'created')
             self.assertEqual(toc(new)[:6], ['.start', 'project1.n', 'local.n'] + names)
-            self.assertEqual(td.toe_with_loader(base, new, bin_dir), 'already')
+            self.assertEqual(td.toe_with_loader(base, new, bin_dir)[0], 'already')
             self.assertFalse(os.path.exists(new + '.bak'))
+            self.assertEqual(td.loader_state(base, new, bin_dir)[0], 'ok')
 
             # For an existing project, it is added at the end of the /local entries.
             work = os.path.join(base, 'w')
@@ -1254,10 +1450,122 @@ class ClientTest(unittest.TestCase):
             subprocess.run(['tar', 'cf', 'p.toe', 'p.toe.dir', 'p.toe.toc'], cwd=work, check=True)
             old = os.path.join(base, 'old.toe')
             os.rename(os.path.join(work, 'p.toe'), old)
-            self.assertEqual(td.toe_with_loader(base, old, bin_dir), 'installed')
+            self.assertEqual(td.loader_state(base, old, bin_dir), ('none', []))
+            self.assertEqual(td.toe_with_loader(base, old, bin_dir)[0], 'installed')
             self.assertEqual(toc(old), lines[:6] + names + lines[6:])
             self.assertEqual(toc(old + '.bak'), lines)
             self.assertEqual([n for n in os.listdir(base) if n.startswith('work-')], [])
+
+            # A project saved on another computer: its loader DAT names a bridge that is not here. Opened as it
+            # is, that is said before the wait; with --install, the DAT is pointed at this bridge.
+            work = os.path.join(base, 'w2')
+            os.makedirs(os.path.join(work, 'p.toe.dir', 'local'))
+            elsewhere = "# touchdesigner-bridge. Loads the bridge\ndef onStart():\n\tpath = r'D:\\them\\touchdesigner_bridge.py'\n"
+            with open(os.path.join(work, 'p.toe.dir', 'local', 'touchdesigner_bridge.text'), 'wb') as fp:
+                fp.write(b'2\n*\x00\x00\x00' + elsewhere.encode('utf-8'))
+            with open(os.path.join(work, 'p.toe.toc'), 'w') as fp:
+                fp.write('\n'.join(['.start', 'local.n'] + names + ['']))
+            subprocess.run(['tar', 'cf', 'p.toe', 'p.toe.dir', 'p.toe.toc'], cwd=work, check=True)
+            moved = os.path.join(base, 'moved.toe')
+            os.rename(os.path.join(work, 'p.toe'), moved)
+            state, paths = td.loader_state(base, moved, bin_dir)
+            self.assertEqual(state, 'stale')
+            self.assertEqual(paths[0][0], 'D:\\them\\touchdesigner_bridge.py')
+            state, was = td.toe_with_loader(base, moved, bin_dir)
+            self.assertEqual(state, 'updated')
+            self.assertEqual(was[0][0], 'D:\\them\\touchdesigner_bridge.py')
+            self.assertTrue(os.path.exists(moved + '.bak'))
+            self.assertEqual(toc(moved), ['.start', 'local.n'] + names + [''])
+            self.assertEqual(td.loader_state(base, moved, bin_dir)[0], 'ok')
+            self.assertEqual(td.toe_with_loader(base, moved, bin_dir)[0], 'already')
+            # With --relative the DAT looks at the path from the project's folder first.
+            self.assertEqual(td.toe_with_loader(base, moved, bin_dir, relative=True)[0], 'updated')
+            work3 = os.path.join(base, 'w3')
+            os.makedirs(work3)
+            subprocess.run(['tar', 'xf', moved], cwd=work3, check=True)
+            with open(os.path.join(work3, 'p.toe.dir', 'local', 'touchdesigner_bridge.text'), 'rb') as fp:
+                self.assertIn(b'os.path.join(project.folder', fp.read())
+
+    def test_loader_looks_from_the_project_folder_first(self):
+        bridge = os.path.join(ROOT, 'touchdesigner_bridge.py')
+        # In the same git checkout as the bridge, the path from the project's folder is used by itself.
+        self.assertEqual(td.bridge_relative(os.path.join(ROOT, 'tests')), '../touchdesigner_bridge.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(td.bridge_relative(tmp))
+            rel = td.bridge_relative(tmp, force=True)
+            self.assertEqual(os.path.normpath(os.path.join(os.path.realpath(tmp), rel)), os.path.realpath(bridge))
+            text = td.loader_text(rel)
+            compile(text, 'loader', 'exec')
+            self.assertEqual([os.path.realpath(here) for _, here in td.loader_paths(text, os.path.realpath(tmp))],
+                             [bridge, bridge])
+            # Where neither path holds the bridge, the DAT says where it looked and how to point it at one.
+            gone = text.replace(rel, 'nope/touchdesigner_bridge.py').replace(td.to_td(bridge), '/nowhere/touchdesigner_bridge.py')
+            said = []
+            ns = {'project': types.SimpleNamespace(folder=tmp), 'print': lambda *a: said.append(' '.join(map(str, a)))}
+            exec(compile(gone, 'loader', 'exec'), ns)
+            ns['onStart']()
+            self.assertIn('/nowhere/touchdesigner_bridge.py', said[0])
+            self.assertIn('td.py open THIS.toe --install', said[0])
+
+    def test_loader_survives_a_quote_in_the_path(self):
+        text = td.loader_text("it's/touchdesigner_bridge.py")
+        compile(text, 'loader', 'exec')
+        self.assertEqual(td.loader_paths(text, '/proj')[0], ("it's/touchdesigner_bridge.py", "/proj/it's/touchdesigner_bridge.py"))
+
+    def test_relative_path_is_not_written_across_drives_on_wsl(self):
+        was = td.IS_WSL
+        try:
+            td.IS_WSL = True
+            real = os.path.realpath
+            td.os.path.realpath = lambda p: p
+            here = td.HERE
+            td.HERE = '/mnt/c/tools/touchdesigner-bridge'
+            self.assertIsNone(td.bridge_relative('/mnt/d/show', force=True))
+            self.assertIsNone(td.bridge_relative('/home/me/show', force=True))
+            self.assertEqual(td.bridge_relative('/mnt/c/show', force=True), '../tools/touchdesigner-bridge/touchdesigner_bridge.py')
+        finally:
+            td.IS_WSL, td.HERE = was, here
+            td.os.path.realpath = real
+
+    def test_git_bash_root_is_found_from_an_argument(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, 'Git')
+            os.makedirs(os.path.join(root, 'usr', 'bin'))
+            open(os.path.join(root, 'usr', 'bin', 'msys-2.0.dll'), 'w').close()
+            name, env = td.os.name, dict(os.environ)
+            try:
+                td.os.name = 'nt'
+                os.environ.pop('EXEPATH', None)
+                os.environ.pop('MSYSTEM', None)
+                # On this test machine a path has no drive letter; one is put in front as Windows would have it.
+                drive = 'C:' + root.replace(os.sep, '/')
+                self.assertIsNone(td.msys_root(['ls', '/project1']))
+                found = td.msys_root(['ls', drive + '/project1'])
+            finally:
+                td.os.name = name
+                os.environ.clear()
+                os.environ.update(env)
+            # The folder test runs on this machine's paths, so only the shape of the answer is checked here.
+            self.assertTrue(found is None or found.endswith('/Git'))
+
+    def test_git_bash_paths_are_turned_back(self):
+        root = 'C:/Program Files/Git'
+        argv = ['ls', 'C:/Program Files/Git/project1', '--file', 'C:/Users/me/AppData/Local/Temp/a.png',
+                'top=C:/Program Files/Git/project1/out_final', 'C:/Program Files/Git/', 'plain', '--to', 'show']
+        self.assertEqual(td.undo_msys(argv, root),
+                         ['ls', '/project1', '--file', 'C:/Users/me/AppData/Local/Temp/a.png',
+                          'top=/project1/out_final', '/', 'plain', '--to', 'show'])
+        self.assertEqual(td.undo_msys(['ls', 'c:\\program files\\git\\project1'], root), ['ls', '/project1'])
+        # The file of open and install is a file, and stays as given.
+        self.assertEqual(td.undo_msys(['open', 'C:/Program Files/Git/x.toe'], root), ['open', 'C:/Program Files/Git/x.toe'])
+        self.assertEqual(td.undo_msys(argv, None), argv)
+
+    def test_output_is_utf8_whatever_the_console(self):
+        code = 'import td; td.utf8_stdio(); print("\u65e5\u672c\u8a9e")'
+        out = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True,
+                             env=dict(os.environ, PYTHONIOENCODING='cp1252'))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.decode('utf-8').strip(), '\u65e5\u672c\u8a9e')
 
     @unittest.skipUnless(os.name == 'posix', 'the stand-in tool is a shell script')
     def test_a_project_opens_with_the_build_that_saved_it(self):

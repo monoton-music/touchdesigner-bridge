@@ -42,6 +42,8 @@ python3 td.py help                  # 全てのコマンドを表示します
 
 `td.py open FILE.toe` は TD を起動し、接続できたら終了します。ファイルがない場合は、ブリッジを読み込む Execute DAT（`/local/touchdesigner_bridge`）を入れた空のプロジェクトを作成します。既存の .toe に `--install` を付けると、同じ DAT を追加してからファイルを開きます。この DAT が入った .toe は、以後は開くだけで接続できます。ファイルは TD に付属する `toeexpand` と `toecollapse` で書き換え、元のファイルは `.bak` として残します。
 
+この DAT は `touchdesigner_bridge.py` のパスを持ちます。ブリッジが .toe と同じ git のリポジトリにある場合は、プロジェクトのフォルダからの相対パスも書き込み、先にそちらを参照するので、リポジトリを別の PC に clone しても接続できます。同じリポジトリにない場合も、`--relative` を付けると相対パスを書き込みます。別の PC で保存した .toe の DAT が、この PC にないブリッジを指していることがあります。`open` は TD を起動する前にそのことを出力し、`open --install` は DAT をこのブリッジに向け直します。
+
 .toe を変更せずに接続する場合は、実行中の TD のテキストポート（Alt+T、macOS では Option+T）に次の 1 行を貼り付けて実行します。`python3 td.py setup` は、現在の環境のパスでこのコードを出力し、クリップボードにもコピーします。
 
 ```python
@@ -69,7 +71,7 @@ exec(open(r'C:\path\to\touchdesigner-bridge\touchdesigner_bridge.py', encoding='
 ### 問題の調査
 
 ```bash
-python3 td.py info                           # ビルド、実測の fps、スキップされたフレーム数を表示します
+python3 td.py info                           # ビルド、ライセンスとその制限、実測の fps、スキップされたフレーム数を表示します
 python3 td.py err                            # エラーと警告を表示します。同じ内容は 1 行にまとめて件数を表示します
 python3 td.py cook /project1 --n 20          # OP を cook 時間の長い順に表示し、COMP ごとの合計も表示します
 python3 td.py mem /project1                  # OP をメモリ使用量の多い順に表示します
@@ -97,10 +99,14 @@ python3 td.py top /project1/out1             # 長辺 768 px 以下の PNG と�
 python3 td.py top /project1/out1 --max 0 --crop 800,400,320,180    # 指定した領域を等倍で保存します（左上からの x、y、幅、高さ）
 python3 td.py look /project1/out1            # 画像の階調、黒つぶれと白とびの面積、色相を数値で表示します
 python3 td.py compare /project1/out1 /project1/lv1 opacity=0.5     # 同じフレームで変更の前後を比較し、変更は元に戻します
+python3 td.py measure /project1/out1 --above 0.5,0.9               # cook し直したうえで、チャンネルごとの平均、最小、最大と、各しきい値を超える画素数を表示します
+python3 td.py sheet /project1/out1 --every 2 --count 8             # 2 秒おきの 8 コマを、番号付きの 1 枚の画像にまとめます
 python3 td.py motion /project1/out1          # 連続フレームの一覧画像を保存し、動きの速度と位置を表示します
 python3 td.py trace /project1/cam ty rz frames=300                 # パラメータの時間変化（範囲、速度、急変、反転）を表示します
 python3 td.py record /project1/out1 --seconds 3 --file clip.mp4    # 指定した秒数を動画に書き出します。再生して動きのテンポを確認するのに使います
 python3 td.py shot /project1                 # /project1 をネットワークエディタに表示して、TD のウィンドウを画像に保存します
+python3 td.py panel /project1/controls       # パネル COMP を、そのサイズのビューアーの窓に表示して、TD の描画どおりに画像に保存します
+python3 td.py click /project1/controls/go    # パネルにマウスの押下と解放を送ります。パネルのコールバックが実行されます
 ```
 
 ### ネットワークの編集
@@ -141,7 +147,7 @@ python3 td.py py 'result = [c.name for c in root.children]'   # 任意の Python
 - 空の COMP に `build` を実行すると、OP を配線に沿って左から右へ整列します。
 - 式やマテリアルの設定で参照されている OP は、参照元の OP へ接続されているものとみなして隣に配置します。たとえば、ほかの OP の式から読まれる LFO は、その OP のすぐ左に配置します。
 - 既に OP がある COMP では、追加した OP を接続先の隣に配置し、既存の OP は移動しません。ただし、既存の配線の途中に挿入するときに間隔が不足する場合は、右側の OP をまとめて右へ移動し、その旨を出力に記載します。
-- `py` のスクリプトで `create()` を使うと、作成した OP は全て同じ位置に配置されます。スクリプトの実行後、作成された OP がほかの OP と重なっている場合は `build` と同じ規則で配置し直し、その旨を出力に記載します。スクリプトが重ならない位置に配置した OP は移動しません。
+- `py` のスクリプトで `create()` を使うと、作成した OP は全て同じ位置に配置されます。スクリプトの実行後、作成された OP がほかの OP と重なっている場合は `build` と同じ規則で配置し直し、移動した OP ごとに移動前と移動後の位置を出力します。スクリプトが重ならない位置に配置した OP は移動しません。`py --no-arrange` を付けるか、スクリプトで `arrange = False` と書くと、全ての OP をスクリプトが指定した位置のまま残します。
 - `layout` は COMP 全体を再配置するので、ブリッジ以外が配置した OP がある COMP では実行を拒否します。所有者から整理を依頼された場合は `--yes` を指定します。
 - ブリッジが配置した OP の記録は、TD の起動中だけ保持されます。
 
@@ -156,10 +162,10 @@ python3 td.py wait --when 'op("/project1/timer1")["done"].eval() == 1'   # 式�
 
 ## 画像の保存先
 
-- `top`、`motion`、`compare`、`record` は、`--file` で指定したパスに保存します。省略した場合は一時フォルダ内の `touchdesigner-bridge/<pid>/img` に保存し、そのパスを返します。
+- `top`、`motion`、`compare`、`sheet`、`panel`、`record` は、`--file` で指定したパスに保存します。省略した場合は一時フォルダ内の `touchdesigner-bridge/<pid>/img` に保存し、そのパスを返します。
 - このフォルダは TD を終了しても残ります。終了してから 10 分以上経ったフォルダは、次にいずれかの TD がブリッジを読み込んだときに削除されます。残したい画像は `--file` で保存先を指定してください。
-- macOS で `shot` を使用するには、ターミナルに画面収録の権限が必要です。Windows では TD が自身のウィンドウをキャプチャするので、SSH や WSL からも実行できます。
-- `record` は、H.264 に対応していない環境では Motion JPEG で書き出します。
+- macOS で `shot` と `panel` を使用するには、ターミナルに画面収録の権限が必要です。Windows では TD が自身のウィンドウをキャプチャするので、SSH や WSL からも実行できます。
+- `record` は、Non-Commercial ライセンスなど H.264 を使えない環境では Motion JPEG で書き出し、その理由を出力します。
 
 ## cook 時間の見方
 
@@ -172,6 +178,7 @@ python3 td.py wait --when 'op("/project1/timer1")["done"].eval() == 1'   # 式�
 TD 側のスクリプトは、一時フォルダ内のリクエスト用フォルダを毎フレーム確認し、検出したリクエストをメインスレッドで実行して、結果を同じ場所に書き出します。`td.py` はリクエストを書き込んで結果を待ちます。1 回のリクエストは 1〜2 フレームで完了します。
 
 - ポートを開かないので、ほかの端末からはアクセスできず、TD を複数起動しても競合しません。
+- 出力はどの OS でも UTF-8 なので、Windows で DAT に日本語が含まれていても停止しません。Git Bash は `/project1/...` を Python に渡す前に `C:/Program Files/Git/project1/...` へ変換しますが、`td.py` が OP のパスに戻すので、`MSYS_NO_PATHCONV=1` は不要です。
 - 出力では、一覧を省略したときは残りの件数を示し、パスやパラメータの名前を誤ったときはトレースバックの代わりに近い名前の候補を返します。
 - 画像はブロックの平均で整数分の 1 に縮小するので、細い線やフィルムグレインが失われにくくなります。アルファチャンネルは破棄します。
 
@@ -193,6 +200,8 @@ Windows と macOS の TouchDesigner 2023 以降のビルドを対象にしてい
 - TouchDesigner 2025.32460、Windows 11（WSL2 から操作）
 - TouchDesigner 2025.33230、macOS
 - TouchDesigner 2023.12600、Windows 11（WSL2 から操作）。OP の配置、`shot`、`tests/live.py` は確認していません。
+
+`panel` と `click` は macOS でだけ確認しました。Git Bash への対応は、Git Bash を模擬したテストでだけ確認しています。
 
 ## テスト
 

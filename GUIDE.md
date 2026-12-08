@@ -15,7 +15,7 @@ What no command does, do with `py`.
 - `td.py py 'result = ...'` runs Python inside TD and prints `result`. A longer script goes in through standard input: `td.py py - < script.py`.
 - The script sees what the textport sees (`op`, `root`, `absTime`, `project`, `tdu`).
 - Paths on the command line are converted for TD. Paths written inside a script are not: under WSL, write them as TD sees them (`D:/work/file.glsl`).
-- OPs a script makes with `create()` all start on one spot. After the script, those that lie on another are arranged as `build` arranges what it makes, and the reply says so. Wire them in the script, so they are arranged along the wiring.
+- OPs a script makes with `create()` all start on one spot. After the script, those that lie on another are arranged as `build` arranges what it makes, and the reply lists each OP that moved, from where to where. Wire them in the script, so they are arranged along the wiring. When the script sets every position itself, run it with `py --no-arrange` (or put `arrange = False` in it) and nothing is moved.
 - `py` does not take `--when`. Put `td.py wait --when 'EXPR'` before it.
 - A wrong path or parameter name is answered with the near names that exist. Read the reply before retrying.
 - Commands add a `note` line when what they just did has a known catch: a type made by `new` or `build` that needs a setting, a picture from `top` that is black, white all over or holds invalid values. The note is advice at the moment it applies, so it is not repeated in this guide.
@@ -58,6 +58,7 @@ How much goes into operators and how much into a shader or a script decides who 
 Cooking
 
 - An OP cooks only when something asks for its output. With no viewer and no output, `cook` returns 0 and particles stay at 0. Open the viewer of the output TOP to run it: `td.py py 'op("/project1/out_final").openViewer()'`.
+- A change to a material, a uniform of a GLSL MAT or the render flag inside a Geometry COMP reaches the Render TOP on the next frame, not in the frame it is made. A script that changes one and reads `numpyArray()` right away gets the old picture. `compare` and `measure` cook every TOP the picture is made from first, sources first, so they see it at once; in a script, `cook(force=True)` the Render TOP and then each TOP after it, or read on a later frame.
 - OPs made by `new` and `build` have their node viewer on, and each viewer costs cook time. Turn them off when the network gets heavy: `flag '/project1/*' viewer=0`.
 - OPs in the location open in the network editor cook for their viewers, so the result of `cook` changes with that location.
 - Delayed execution (`run(..., delayFrames=1)`) stops while the timeline is paused unless it is given `delayRef=op.TDResources`.
@@ -69,7 +70,9 @@ Building
 - A `py` script is one undo step. If it raises part-way, what it changed is undone, so a failed script does not leave the network half-built.
 - In a `py` script a relative `op('name')` finds nothing, because the script does not run inside a COMP. Get the COMP first: `p = op('/project1'); p.op('name')`.
 - A GLSL TOP reads three inputs. For more, use a GLSL Multi TOP; `err` names a GLSL TOP wired with more. `setInputs` takes OPs only; an output of a COMP (`comp.outputConnectors[n]`) goes in through `inputConnectors[i].connect(...)`.
-- GLSL MATs that share uniforms keep the values in one MAT, and the others point at it with `inherit`. Kept apart, one is left with old values and a change seems to do nothing.
+- GLSL MATs that share uniforms keep the values in one MAT, and the others point at it with `inherit`. Kept apart, one is left with old values and a change seems to do nothing. Uniforms and arrays added to that MAT after `inherit` is set are passed on too (checked on 2025.33230). An array passed on this way still leaves the warning `Uniform '...' is not assigned` on the MAT that inherits it, although the shader receives the values; setting the same array on that MAT as well clears the warning.
+- A parameter that names an OP reads a plain name as a place next to the OP that has the parameter, and `./name` as a place inside it. On a Container COMP, `top = out_final` is its sibling and `top = ./out_final` its child. `..` alone is the parent of that OP, but `../name` is read from one level above: on `/project1/c`, `../out_final` looks for `/out_final`. For a sibling, write the bare name.
+- A TOP to POP puts its first TOP into `Color` while First RGBA Contains (`rgba`) is Color, its default, whatever Attribute Scope says. Set `rgba=custom` and the names in Attribute Scope become attributes with the values of the channels in Channel Scope (`input0chanscope=r input0attrscope=Heat`). Do not add the same name under New Attribute as well: the attribute is then made by New Attribute and stays at 0.
 - An expression on a material that reads the result of the Render TOP drawing it (`op('render').height`, a camera's `worldTransform`) makes a cook loop, which `err` shows. Read the settings instead (`op('render').par.resolutionh`, the camera's own parameters).
 - A Table DAT is written one cell at a time (`t[row, col] = v`); a slice raises Cell does not exist.
 - `set` adds sequence blocks as needed (`attr3func=lt` on an OP that has two blocks).
@@ -101,12 +104,20 @@ POPs and instancing
 - `top PATH` saves a PNG and returns the path. It shrinks by a whole factor and averages each block, so points and thin lines survive. Alpha is dropped, giving the image over black.
 - For detail, cut a region instead of saving the frame larger: `top PATH --max 0 --crop 800,400,320,180` (x, y, width, height from the top left) saves every pixel of it. `pix` gives the colour of one point.
 - `look PATH` describes the picture in numbers: tonal percentiles, the share that is black, mid, bright or clipped, hues, brightness by thirds, invalid values. Use it to check a claim such as "the mid-tones are lifted" before spending an image on it.
-- `compare TOP TARGET par=value` (or `--swap 'OLD' --with 'NEW'` for the text of a DAT) answers "did this change do anything, and where". It reads the TOP, makes the change, reads again in the same frame and puts the change back. In a moving scene, two pictures taken at different times cannot answer that. `NO VISIBLE DIFFERENCE` means the change does not reach that TOP.
+- `compare TOP TARGET par=value` (or `--swap 'OLD' --with 'NEW'` for the text of a DAT) answers "did this change do anything, and where". It reads the TOP, makes the change, reads again in the same frame and puts the change back. In a moving scene, two pictures taken at different times cannot answer that. Before each reading it cooks every TOP the picture is made from, and a change that has not shown yet is held for three frames, so `NO VISIBLE DIFFERENCE` means the change does nothing to that picture. A change that shows only after a frame or more is reported as such; in each of those frames A is read again with the change taken back, so a picture that moves on its own does not count as a difference. Feedback, Cache and movie TOPs are not cooked again, since each extra cook would move them a step on; the reply names them.
+- `measure PATH` gives numbers to check a picture against: per channel the mean, the smallest and the largest value, and how many pixels go over each level of `--above` (`--above 0.5,0.9,1`), at full resolution and after a fresh cook. `--crop` measures one region. Use it in place of a `numpyArray()` script.
 - A still shows the frame in which it was taken. `--when 'EXPR'` holds a command inside TD and runs it in the first frame in which the Python expression is true: `top /project1/out_final --when 'absTime.seconds % 38 > 9'`. A `sleep` in the shell misses the moment by a round trip or more. If the expression is still false after `--wait` seconds (60 by default) the command is refused. Every command except `py` takes it.
 - `wait --when 'EXPR'` only waits. Use it to hold a shell script until the project reaches a state.
+- `sheet PATH 'EXPR' 'EXPR' ...` takes one shot at each moment, in the order given, each in the first frame its expression is true, and puts them on one numbered sheet with the frame and time of each. `sheet PATH --every 2 --count 12` takes twelve shots two seconds apart. Use it to look through a whole run of a piece.
 - Several commands started in the background with the same `--when` all run in the same frame. That captures every stage of a chain at one moment.
 - With the working colour space at pass-through (the default), TOP values are stored and shown as they are. To work in linear light, keep the chain in a float format (`rgba16float`), do blurs, glow and lens effects there, and convert to display values once, in the last shader.
-- `top`, `motion`, `compare` and `record` take `--file PATH`. Without it they save under the temp folder, which is emptied only after that TD has gone.
+- `top`, `motion`, `compare`, `sheet`, `panel` and `record` take `--file PATH`. Without it they save under the temp folder, which is emptied only after that TD has gone.
+- `info` names the license. Under a Non-Commercial license every TOP is held to 1280x1280: a larger one is scaled down, which changes blurs, glows and anything measured in pixels, and `err` lists each TOP it scaled with the size it asked for. H.264 and H.265 recording need a Commercial license.
+
+## Checking a panel
+
+- `panel COMP` saves a picture of a panel COMP as TD draws it: a floating viewer of the panel's own size is opened, taken and closed. A Parameter COMP shows its values there, which an OP Viewer TOP does not. In Perform mode the picture is of the Perform window.
+- `click COMP --u 0.5 --v 0.5` presses and releases the left mouse button on a panel COMP, `u` and `v` from its bottom left, as a person would: Panel Execute DATs and a Button's own callbacks run. The reply names the panel that took the click, the panel values that changed (`state 0 -> 1`) and any error a callback raised. `--frames N` holds the button down for N frames, `--right` uses the right button.
 
 ## Checking movement
 
@@ -130,6 +141,8 @@ python3 td.py motion /project1/out_final --every 4 --size 240 \
 ## Troubleshooting
 
 - "TD is not responding": TD is not running, or the bridge is not loaded. Use `td.py open FILE.toe` or `td.py setup`.
+- `open` says the loader DAT looks for the bridge where it is not: the .toe was saved on another computer. Close TD and run `td.py open FILE.toe --install`, which points the DAT at this bridge and keeps the original as `.bak`.
+- On Windows, `td.py` prints UTF-8. When another program reads its output as cp1252 and shows garbled Japanese, read it as UTF-8 (`PYTHONIOENCODING` is not needed).
 - Nothing cooks: nothing is looking at the output. Open a viewer.
 - Built it but no image: check `err`, the `camera` and `geometry` of the Render TOP, the render flag and the camera position (`tz` defaults to 5), in that order.
 - Set a value but nothing changes: check the mode with `par PATH NAME --all`. A constant has no effect while an expression or export is in place.

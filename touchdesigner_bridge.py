@@ -317,13 +317,16 @@ def c_err(path='/', limit=40):
                 msg = re.sub(r'^(/\S*:)?\s*(Warning|Error):\s*', '', ln[:m.start()] if m else ln)
                 key = (label, msg)
                 if key not in groups:
-                    groups[key] = [0, where]
+                    groups[key] = [0, where, []]
                     order.append(key)
                 groups[key][0] += 1
+                groups[key][2].append(where)
     lines = []
     for label, msg in order:
-        n, where = groups[(label, msg)]
+        n, where, places = groups[(label, msg)]
         lines.append('%s%s %s%s' % (label, ' x%d' % n if n > 1 else '', msg, '  @ ' + where if where else ''))
+        if _LIMITED.search(msg):
+            lines.extend(_limited(places))
     if o.path.count('/') <= 1:  # the root, or a COMP right under it such as /project1
         lines += _perform_trouble()
     # A GLSL TOP reads three inputs; a fourth is outside sTD2DInputs and reads as black, with no error from TD.
@@ -332,6 +335,37 @@ def c_err(path='/', limit=40):
             lines.append('W %s has %d inputs, but a GLSL TOP reads only three: use a GLSL Multi TOP  @ %s'
                          % (g.name, len([i for i in g.inputs if i is not None]), g.path))
     return '\n'.join(_clip(lines, limit)) or 'no errors, no warnings'
+
+
+_LIMITED = re.compile(r'resolution limited', re.I)
+
+
+def _limited(places, most=12):
+    """For the TOPs a license shrank: the size each asked for and the size it was made at. The size asked for is
+    known when the TOP sets its own; one that takes it from its input says only what it was made at."""
+    out = []
+    for where in places[:most]:
+        o = op(where) if where else None
+        if o is None or getattr(o, 'family', '') != 'TOP':
+            continue
+        asked = ''
+        try:
+            mode = str(o.par.outputresolution.eval())
+            own = (int(o.par.resolutionw.eval()), int(o.par.resolutionh.eval()))
+            if mode == 'custom':
+                asked = '%dx%d' % own
+            elif not [i for i in o.inputs if i is not None] and _max(own) > 1280:
+                # With nothing wired in, a generator uses its own size; only a size over the limit can be
+                # what was shrunk. A file or a device brings its own size, which is not known here.
+                asked = '%dx%d (its own size, with nothing wired in)' % own
+            else:
+                asked = 'its size from %s' % mode
+        except Exception:
+            pass
+        out.append('    %s asks %s, made at %dx%d' % (o.path, asked or '(not known)', o.width, o.height))
+    if len(places) > most:
+        out.append('    ... and %d more' % (len(places) - most))
+    return out
 
 
 def _perform_trouble():
@@ -679,7 +713,12 @@ def c_compare(path, target, file=None, max=768, **change):
     """The same frame of a TOP with and without a change: compare /project1/out /project1/lv1 opacity=0.5, or
     for the text of a DAT, compare /project1/out /project1/shader swap='OLD' with='NEW'. The change is made,
     the picture is read again in the same frame, and the change is put back. Reports both pictures as
-    numbers, how much differs and where, and saves them side by side with the difference."""
+    numbers, how much differs and where, and saves them side by side with the difference.
+
+    Before each reading every TOP the picture is made from is cooked, sources first: a change to a material,
+    a geometry or a render flag does not mark the Render TOP as changed within the frame, and reading the last
+    TOP alone gives the old picture. When the two still match, the change is held for a few frames and the
+    picture read again, which tells a change that arrives a frame later from one that never arrives."""
     import numpy as np
     o = _need(_o(path), 'TOP')
     t = _o(target)
@@ -699,19 +738,29 @@ def c_compare(path, target, file=None, max=768, **change):
     kept_flags = [(n, getattr(t, n)) for n in flags]
     text = t.text if swap is not None else None
 
+    chain = _upstream(o)
+    # A TOP that keeps state from cook to cook would take an extra step each time it is cooked by force, and
+    # that step alone would show as a difference. It is left to cook as it does.
+    held = [c for c in chain if getattr(c, 'OPType', '') in _STATEFUL]
+    chain = [c for c in chain if c not in held]
+
     def grab():
+        for c in chain:
+            try:
+                c.cook(force=True)
+            except Exception:
+                pass
         return np.clip(np.nan_to_num(o.numpyArray()[::-1][:, :, :3].astype('float32')), 0.0, 1.0)
 
-    a = grab()
-    try:
+    def apply():
         if change:
             _set_pars(t, change)
         for n, v in flags.items():
             setattr(t, n, v)
         if swap is not None:
             t.text = text.replace(swap, new)
-        b = grab()
-    finally:
+
+    def restore():
         if text is not None:
             t.text = text
         for n, v in kept_flags:
@@ -722,6 +771,30 @@ def c_compare(path, target, file=None, max=768, **change):
             else:
                 q.val = val
             q.mode = mode
+
+    def same(x, y):
+        return x.shape == y.shape and not (np.abs(y - x) > 1.0 / 255.0).any()
+
+    a = grab()
+    late, moving = 0, False
+    try:
+        apply()
+        b = grab()
+        if same(a, b):
+            # Nothing in this frame. Whether it shows later can be told only on a picture that stands still, so
+            # first, with the change taken back, see whether the picture moves on its own over one frame.
+            restore()
+            yield
+            a2 = grab()
+            moving = not same(a, a2)
+            if not moving:
+                apply()
+                while late < _COMPARE_HOLD and same(a, b):
+                    yield
+                    late += 1
+                    b = grab()
+    finally:
+        restore()
     if a.shape != b.shape:
         raise Refused('the change alters the size of %s (%dx%d to %dx%d), so the two cannot be compared' % (
             o.path, a.shape[1], a.shape[0], b.shape[1], b.shape[0]))
@@ -737,9 +810,23 @@ def c_compare(path, target, file=None, max=768, **change):
         o.path, a.shape[1], a.shape[0],
         ' '.join(['%s=%s' % kv for kv in change.items()] + ['%s=%d' % kv for kv in flags.items()] + (['%r -> %r in %s' % (swap, new, t.path)] if swap is not None else []))),
         line('A', a), line('B', b)]
-    if not moved.any():
-        out.append('NO VISIBLE DIFFERENCE: no pixel changes by a step of 8 bits (largest change %s)' % _num(round(float(d.max()), 5)))
+    if held:
+        out.append('note  %s keep%s state from frame to frame and %s not cooked again for the readings' % (
+            ' '.join(c.name for c in held[:4]), 's' if len(held) == 1 else '', 'was' if len(held) == 1 else 'were'))
+    if not moved.any() and moving:
+        out.append('NO VISIBLE DIFFERENCE in the same frame (largest change %s), with the %d TOPs it is made from cooked '
+                   'again. The picture changes from frame to frame by itself, so a change that would arrive a frame or '
+                   'more later cannot be told from that motion and was not looked for. To look for one, stop what '
+                   'moves (pause the timeline) and compare again' % (_num(round(float(d.max()), 5)), len(chain)))
+    elif not moved.any():
+        out.append('NO VISIBLE DIFFERENCE: no pixel changes by a step of 8 bits (largest change %s), with the %d TOPs '
+                   'it is made from cooked again and the change held for %d frames. Either the change does nothing to '
+                   'this picture, or %s is not part of what it shows' % (
+                       _num(round(float(d.max()), 5)), len(chain), late, t.path))
     else:
+        if late:
+            out.append('note  the difference showed only %d frame%s after the change: something between them '
+                       'passes it on a frame late (a feedback loop, a cache, a CHOP that is sampled)' % (late, '' if late == 1 else 's'))
         ys, xs = np.nonzero(moved)
         out.append('differs in %s%% of the picture, by %s on average there and %s at most; B - A mean %s' % (
             _num(round(float(moved.mean()) * 100, 2)), _num(round(float(d[moved].mean()), 4)), _num(round(float(d.max()), 4)),
@@ -754,6 +841,168 @@ def c_compare(path, target, file=None, max=768, **change):
     return '\n'.join(out)
 
 
+_COMPARE_HOLD = 3     # frames compare holds a change that has not shown yet
+# TOPs that carry state from one cook to the next: cooking them by force moves that state on.
+_STATEFUL = ('feedbackTOP', 'cacheTOP', 'timemachineTOP', 'moviefileinTOP', 'videodeviceinTOP')
+
+
+def _upstream(o, limit=400):
+    """The TOP and every TOP it is made from, sources first, so that cooking them in this order passes a change
+    all the way down. Followed are the wired inputs, a COMP wired in (through the Out TOPs inside it), a TOP
+    named in a parameter (a Select TOP), and for an In TOP the inputs of the COMP around it."""
+    out, seen = [], set()
+
+    def sources(x):
+        found = [i for i in (getattr(x, 'inputs', []) or []) if i is not None]
+        try:
+            for p in x.pars():
+                if getattr(p, 'style', '') == 'TOP':
+                    v = p.eval()
+                    if v is not None and hasattr(v, 'path'):
+                        found.append(v)
+        except Exception:
+            pass
+        if getattr(x, 'OPType', '') == 'inTOP':
+            up = _up(x)
+            found.extend(i for i in (getattr(up, 'inputs', []) or []) if i is not None)
+        return found
+
+    def walk(x):
+        if x is None or x.path in seen or len(seen) >= limit:
+            return
+        seen.add(x.path)
+        for i in sources(x):
+            fam = getattr(i, 'family', '')
+            if fam == 'TOP':
+                walk(i)
+            elif fam == 'COMP':
+                try:
+                    for k in i.findChildren(type=outTOP, maxDepth=1):
+                        walk(k)
+                except Exception:
+                    pass
+        if getattr(x, 'family', '') == 'TOP':
+            out.append(x)
+    walk(o)
+    return out
+
+
+def c_measure(path, above=0.5, crop=None):
+    """A TOP measured as numbers, at full resolution, after every TOP it is made from has cooked: per channel the
+    mean, the smallest and the largest value, and how many pixels go over each level in above (their brightest
+    channel). above takes one level or several, 0.5 or '0.5,0.9,1'. crop='x,y,w,h' measures one region."""
+    import numpy as np
+    o = _need(_o(path), 'TOP')
+    try:
+        levels = [float(x) for x in (above if isinstance(above, (list, tuple)) else str(above).split(','))]
+    except (TypeError, ValueError):
+        raise Refused("above takes one level or several: --above 0.5 or --above '0.5,0.9,1'")
+    if crop is True:
+        raise Refused("crop is 'x,y,w,h' in pixels from the top left corner, for example --crop 800,400,320,180")
+    for c in _upstream(o):
+        if getattr(c, 'OPType', '') in _STATEFUL:
+            continue        # an extra cook would move its state on
+        try:
+            c.cook(force=True)
+        except Exception:
+            pass
+    a = o.numpyArray()[::-1].astype('float64')
+    if crop:
+        a = _region(a, crop)
+    n = a.shape[0] * a.shape[1]
+    if not n:
+        raise Refused('%s has no pixels to measure' % o.path)
+    bad = int((~np.isfinite(a)).sum())
+    # Values that are not numbers count as 0 here; how many there are is said on the first line.
+    a = np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+    out = ['%s %dx%d%s  frame %d  %d pixels%s' % (o.path, o.width, o.height, '  crop %s' % crop if crop else '',
+                                                 absTime.frame, n, '  INVALID VALUES: %d (nan or inf)' % bad if bad else '')]
+    for k, name in enumerate('rgba'[:a.shape[2]]):
+        ch = a[:, :, k]
+        out.append('%s  mean %s  min %s  max %s' % (name, _num(round(float(ch.mean()), 5)), _num(round(float(ch.min()), 5)),
+                                                   _num(round(float(ch.max()), 5))))
+    top = a[:, :, :3].max(axis=2)
+    for lv in levels:
+        c = int((top > lv).sum())
+        out.append('over %s  %d pixels (%s%%)' % (_num(lv), c, _num(round(100.0 * c / _max(n, 1), 3))))
+    return '\n'.join(out)
+
+
+def c_sheet(path, *at, **kw):
+    """Several moments of a TOP on one sheet. Each argument is a Python expression, as in --when: the shot is
+    taken in the first frame in which it is true, one after another in the order given. every=S count=N takes N
+    shots S seconds apart instead. Options: cols (4), max (long side of one shot, 480), crop, file, wait
+    (seconds each shot may wait, 60)."""
+    import numpy as np
+    o = _need(_o(path), 'TOP')
+    every, count = kw.pop('every', None), kw.pop('count', None)
+    try:
+        cols, long_side, wait = int(kw.pop('cols', 4)), int(kw.pop('max', 480)), float(kw.pop('wait', 60))
+    except (TypeError, ValueError):
+        raise Refused('cols and max are whole numbers and wait a number of seconds')
+    crop, file = kw.pop('crop', None), kw.pop('file', None)
+    if kw:
+        raise Refused('sheet takes cols, max, crop, file, wait, every and count, not: %s' % ' '.join(kw))
+    if every is not None:
+        if at:
+            raise Refused('give either expressions or every and count, not both')
+        try:
+            every, count = float(every), int(8 if count is None else count)
+        except (TypeError, ValueError):
+            count = 0
+        if count < 1 or not every > 0:
+            raise Refused('every is seconds between shots, more than 0, and count the number of shots, at least 1: '
+                          '--every 2 --count 8')
+        wait = _max(wait, every + 10)       # each shot waits about every seconds for its moment
+        at = ['absTime.seconds >= %s' % _num(round(absTime.seconds + every * i, 4)) for i in range(count)]
+    if not at:
+        raise Refused("name the moments: sheet TOP 'EXPR' 'EXPR' ... (each as in --when), or --every 2 --count 8")
+    if cols < 1 or long_side < 16:
+        raise Refused('cols is at least 1 and max at least 16')
+    ns = dict(_base)
+    shots, said = [], []
+    for i, expr in enumerate(at):
+        t0 = time.perf_counter()
+        while True:
+            try:
+                ok = eval(str(expr), ns)
+            except Exception as e:
+                raise Refused('shot %d: %s: %s. Each moment is a Python expression, as in --when' % (i + 1, e.__class__.__name__, e))
+            if ok:
+                break
+            if time.perf_counter() - t0 > wait:
+                raise Refused('shot %d: %s was still false after %s s. Raise --wait, or check the expression' % (i + 1, expr, _num(wait)))
+            yield
+        a = o.numpyArray()[::-1][:, :, :3].astype('float32')
+        if crop:
+            a = _region(a, crop)
+        a = np.clip(np.nan_to_num(_shrink(a, long_side)[0]), 0.0, 1.0)
+        shots.append(a)
+        said.append('%d  frame %d  %s s  %s' % (i + 1, absTime.frame, _num(round(absTime.seconds, 3)), expr))
+        yield       # the next moment is looked for from the next frame on
+    h = _max(s.shape[0] for s in shots)
+    w = _max(s.shape[1] for s in shots)
+    tiles = []
+    for s in shots:
+        t = np.zeros((h, w, 3), dtype='float32')
+        t[:s.shape[0], :s.shape[1]] = s
+        tiles.append(t)
+    try:
+        import cv2
+        for n, t in enumerate(tiles):
+            cv2.putText(t, str(n + 1), (6, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(t, str(n + 1), (6, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (1, 1, 1), 1, cv2.LINE_AA)
+    except Exception:
+        pass
+    cols = min(cols, len(tiles))
+    tiles += [np.zeros_like(tiles[0])] * (-len(tiles) % cols)
+    sheet = np.concatenate([np.concatenate(tiles[i:i + cols], axis=1) for i in range(0, len(tiles), cols)], axis=0)
+    file = file or os.path.join(_img, o.path.strip('/').replace('/', '_') + '_sheet.png')
+    if not _save_png(sheet, file):
+        raise Refused('cannot write %s (it needs cv2 in this TouchDesigner)' % file)
+    return '\n'.join(said + ['sheet  %s  (%d shots, numbered, left to right, top to bottom)' % (file, len(shots))])
+
+
 def c_record(path, seconds=3, file=None, codec=None):
     """Record a TOP to a movie file for a number of seconds, for a person to watch. A Movie File Out TOP is
     made next to the TOP for the length of the recording and removed afterwards. The project keeps running
@@ -765,6 +1014,7 @@ def c_record(path, seconds=3, file=None, codec=None):
         seconds = 0
     if isinstance(seconds, bool) or not 0 < seconds <= 600:
         raise Refused('seconds is how long to record, more than 0 and at most 600')
+    fell = None
     m = _up(o).create('moviefileoutTOP', 'bridge_record')
     try:
         try:
@@ -791,7 +1041,9 @@ def c_record(path, seconds=3, file=None, codec=None):
         yield
         problem = m.errors()
         if problem and codec == 'h264' and 'mjpa' in codecs:
-            # H.264 goes through the graphics card's encoder; without one, fall back to Motion JPEG.
+            # H.264 goes through the graphics card's encoder, and a Non-Commercial license may not use it.
+            # Without it, fall back to Motion JPEG and say why.
+            fell = re.sub(r'^(Error|Warning):\s*|\s*\(/[^()]*\)$', '', problem.strip().splitlines()[-1].strip())
             m.par.record.val = False
             codec, file = 'mjpa', os.path.splitext(file)[0] + '.mov'
             m.par.videocodec.val = codec
@@ -813,9 +1065,10 @@ def c_record(path, seconds=3, file=None, codec=None):
         m.destroy()
     if not os.path.exists(file):
         raise Refused('recorded, but no file was written: %s' % file)
-    return '%s %dx%d  %s s, %d frames (%s fps), %s, %s MB: %s' % (
+    return '%s %dx%d  %s s, %d frames (%s fps), %s, %s MB: %s%s' % (
         o.path, o.width, o.height, _num(round(span, 2)), frames, _num(round(frames / _max(span, 1e-6), 1)), codec,
-        _num(round(os.path.getsize(file) / 1e6, 1)), file)
+        _num(round(os.path.getsize(file) / 1e6, 1)), file,
+        '\nnote  recorded as Motion JPEG, because H.264 failed: %s' % fell if fell else '')
 
 
 _BARS = ' .:-=+*#%@'
@@ -877,11 +1130,24 @@ def _pane():
         return '?'
 
 
+def _license_line():
+    """The license this TD runs under, and what a Non-Commercial one holds back. TD names the limit only in a
+    warning on each TOP it shrinks, which is easy to read past."""
+    try:
+        kind = str(licenses.type)
+        nc = bool(getattr(licenses, 'isNonCommercial', 'Non-Commercial' in kind))
+    except Exception:
+        return 'license unknown (this build has no licenses object)'
+    return 'license %s%s' % (kind, ': every TOP is held to 1280x1280 (a larger one is scaled down, and its warning '
+                                   'says so), and H.264/H.265 recording needs a Commercial license' if nc else '')
+
+
 def c_info(frames=30):
-    """Build, project and measured frame time."""
+    """Build, license, project and measured frame time."""
     t = yield from _frame_times(frames)
     return '\n'.join([
         'build %s  toe %s' % (app.build, project.name),
+        _license_line(),
         _frame_line(*t, frames),
         'ops %d  realTime %s  frame %d' % (len(root.findChildren()), project.realTime, absTime.frame),
         'network editor at %s' % _pane(),
@@ -1972,14 +2238,8 @@ def c_show(path):
     return c.path
 
 
-def c_window(file=None):
-    """Save a picture of this TD's own main window as a PNG (Windows). Taken from inside TD, so it works
-    when the command comes from a session that has no desktop of its own, such as SSH. Used by td.py shot."""
-    if os.name != 'nt':
-        raise Refused('on this system td.py takes the picture itself')
+def _win_api():
     import ctypes
-    import struct
-    import zlib
     from ctypes import wintypes
     V, I, U = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint
     u, g = ctypes.windll.user32, ctypes.windll.gdi32
@@ -1992,6 +2252,12 @@ def c_window(file=None):
     g.GetDIBits.argtypes = [V, V, U, U, V, V, U]
     g.DeleteObject.argtypes = [V]
     g.DeleteDC.argtypes = [V]
+    return ctypes, wintypes, u, g
+
+
+def _win_windows():
+    """The visible windows of this TD process, as (area, handle, width, height)."""
+    ctypes, wintypes, u, g = _win_api()
     pid, found = os.getpid(), []
 
     def each(h, _):
@@ -2003,9 +2269,14 @@ def c_window(file=None):
             found.append(((r.right - r.left) * (r.bottom - r.top), h, r.right - r.left, r.bottom - r.top))
         return True
     u.EnumWindows(ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(each), 0)
-    if not found or _max(found)[0] <= 0:
-        raise Refused('this TD has no visible window (minimised, or started without a desktop)')
-    _, h, w, hgt = _max(found)
+    return found
+
+
+def _win_capture(h, w, hgt, file):
+    """Save one window of this process as a PNG, as the compositor holds it."""
+    import struct
+    import zlib
+    ctypes, wintypes, u, g = _win_api()
     head = struct.pack('<IiiHHIIiiII', 40, w, -hgt, 1, 32, 0, 0, 0, 0, 0, 0)     # top row first, 32 bits a pixel
     buf = ctypes.create_string_buffer(w * hgt * 4)
     dc = u.GetWindowDC(h)
@@ -2031,12 +2302,176 @@ def c_window(file=None):
 
     def chunk(kind, data):
         return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xffffffff)
-    file = file or os.path.join(_img, 'window.png')
     os.makedirs(os.path.dirname(os.path.abspath(file)), exist_ok=True)
     with open(file, 'wb') as fp:
         fp.write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, hgt, 8, 2, 0, 0, 0)) +
                  chunk(b'IDAT', zlib.compress(rows, 6)) + chunk(b'IEND', b''))
     return file
+
+
+def c_window(file=None):
+    """Save a picture of this TD's own main window as a PNG (Windows). Taken from inside TD, so it works
+    when the command comes from a session that has no desktop of its own, such as SSH. Used by td.py shot."""
+    if os.name != 'nt':
+        raise Refused('on this system td.py takes the picture itself')
+    found = _win_windows()
+    if not found or _max(found)[0] <= 0:
+        raise Refused('this TD has no visible window (minimised, or started without a desktop)')
+    _, h, w, hgt = _max(found)
+    return _win_capture(h, w, hgt, file or os.path.join(_img, 'window.png'))
+
+
+def _panel_comp(path):
+    o = _o(path)
+    if not o.isCOMP or getattr(o, 'panel', None) is None:
+        raise Refused('%s is a %s, not a panel COMP (Container, Button, Slider, Field, Parameter ...). For a TOP, '
+                      'use top' % (o.path, o.OPType))
+    return o
+
+
+def _performing():
+    """The Window COMP the Perform window shows when Perform mode is on, else None."""
+    try:
+        if not ui.performMode:
+            return None
+        w = project.performWindowPath
+        return w if hasattr(w, 'path') else op(str(w or '')) or str(w)
+    except Exception:
+        return None
+
+
+def c_viewer(path, close=False):
+    """Open a floating viewer of a panel COMP, borderless and at its own size, or close it again. Used by
+    td.py panel on macOS, which takes the picture of the window it opens. In Perform mode nothing opens:
+    the answer is 'perform', and the picture is of the Perform window."""
+    o = _panel_comp(path)
+    if close:
+        o.closeViewer()
+        return 'closed'
+    if _performing() is not None:
+        return 'perform'
+    o.openViewer(unique=True, borders=False)
+    return 'opened %dx%d' % (o.width, o.height)
+
+
+def c_panel(path, file=None, frames=6):
+    """Save a picture of a panel COMP as TD draws it: a floating viewer is opened at the panel's own size,
+    left to draw for a few frames, taken and closed. In Perform mode the Perform window is taken instead.
+    Windows only: on macOS td.py takes the picture itself."""
+    if os.name != 'nt':
+        raise Refused('on this system td.py takes the picture itself')
+    o = _panel_comp(path)
+    file = file or os.path.join(_img, o.path.strip('/').replace('/', '_') + '_panel.png')
+    if _performing() is not None:
+        found = _win_windows()
+        if not found or _max(found)[0] <= 0:
+            raise Refused('Perform mode is on, but its window is not visible (minimised?)')
+        _, h, w, hgt = _max(found)
+        return 'Perform mode is on: the Perform window, showing %s: %s' % (
+            getattr(_performing(), 'path', _performing()), _win_capture(h, w, hgt, file))
+    before = set(f[1] for f in _win_windows())
+    o.openViewer(unique=True, borders=False)
+    try:
+        new = []
+        for _ in range(_max(int(frames), 2) * 10):
+            yield
+            new = [f for f in _win_windows() if f[1] not in before and f[0] > 0]
+            if new:
+                break
+        for _ in range(_max(int(frames), 2)):
+            yield       # the viewer draws its first frames after it appears
+        if not new:
+            raise Refused('the viewer of %s did not appear' % o.path)
+        _, h, w, hgt = _max(new)
+        return '%s %dx%d: %s' % (o.path, o.width, o.height, _win_capture(h, w, hgt, file))
+    finally:
+        o.closeViewer()
+
+
+_PANEL_VALUES = ('state', 'select', 'lselect', 'rselect', 'mselect', 'inside', 'rollover', 'u', 'v', 'click',
+                 'value0', 'field', 'focusselect')
+
+
+def _panel_values(o):
+    out = {}
+    for n in _PANEL_VALUES:
+        try:
+            v = getattr(o.panel, n)
+        except Exception:
+            continue
+        if v is None:
+            continue
+        try:
+            out[n] = float(v)
+        except Exception:
+            out[n] = str(v)
+    return out
+
+
+def c_click(path, u=0.5, v=0.5, frames=1, right=False):
+    """Click a panel COMP as a mouse would: button down at u, v (0 to 1 from the bottom left of the panel),
+    held for frames frames, then up. Its callbacks (a Panel Execute DAT, a Button's own) run as they do for a
+    person's click. Reports which panel took the click, the panel values that changed, and errors raised."""
+    o = _panel_comp(path)
+    try:
+        u, v = float(u), float(v)
+    except (TypeError, ValueError):
+        raise Refused('u and v are numbers from 0 to 1, from the bottom left of the panel: --u 0.5 --v 0.5')
+    try:
+        frames = _max(int(frames), 1)
+    except (TypeError, ValueError):
+        raise Refused('frames is how many frames the button is held down, a whole number')
+    side = 'right' if right else 'left'
+    scope = _up(o) or o
+    errs = (scope.scriptErrors(recurse=True) or '') if hasattr(scope, 'scriptErrors') else ''
+    kids = [o] + [c for c in o.findChildren() if getattr(c, 'panel', None) is not None]
+    before = dict((c.id, _panel_values(c)) for c in kids)
+    took = []
+    if hasattr(o, 'interactMouse'):
+        o.interactMouse(u, v, **{side: True})
+        try:
+            try:
+                took = [i[1].path for i in o.interactStatus() if len(i) > 2 and i[2] == 'touch' and hasattr(i[1], 'path')]
+            except Exception:
+                took = []
+            for _ in range(frames):
+                yield
+        finally:
+            # Released whatever happens, so that no button is left held down in TD.
+            o.interactMouse(u, v, **{side: False})
+        yield
+        try:
+            o.interactClear()
+        except Exception:
+            pass
+    elif hasattr(o, 'click'):
+        # Builds without interactMouse: click() does the press and the release at once, and says nothing of
+        # which panel took it.
+        if o.OPType == 'buttonCOMP':
+            o.click(1, **{side: True})
+        else:
+            o.click(u, v, **{side: True})
+        took = None
+    else:
+        raise Refused('this build cannot click %s' % o.path)
+    yield
+    out = ['clicked %s at u %s v %s with the %s button%s' % (
+        o.path, _num(u), _num(v), side,
+        '' if took is None else ': taken by ' + ' '.join(took) if took else
+        ': no panel took the click (u, v outside, or nothing there that takes a click)')]
+    for c in kids:
+        after = _panel_values(c)
+        was = before.get(c.id, {})
+        changed = ['%s %s -> %s' % (n, _num(was.get(n)), _num(x)) for n, x in after.items()
+                   if was.get(n) != x and n not in ('u', 'v', 'inside', 'rollover')]
+        if changed:
+            out.append('  %s  %s' % (_rel(c, o) if c is not o else c.name, '  '.join(changed)))
+    if len(out) == 1:
+        out.append('  no panel value changed')
+    now = (scope.scriptErrors(recurse=True) or '') if hasattr(scope, 'scriptErrors') else ''
+    new = [ln.strip() for ln in now.splitlines() if ln.strip() and ln not in errs]
+    out.extend('E %s' % ln for ln in new[:10])
+    return '\n'.join(out)
 
 
 @_undoable
@@ -2494,20 +2929,27 @@ def _start(name):
                 kw = req.get('kw', {})
                 when = kw.pop('when', None)
                 wait = kw.pop('wait', 60) if when is not None else 60
-                if fn is None:
+                if req['cmd'] == 'py':
+                    # py with options (td.py py --no-arrange) comes as JSON; plain py comes as a .py file.
+                    if when is not None:
+                        raise Refused('py does not take --when. Put td.py wait --when EXPR before it')
+                    result = _run_script((req.get('args') or [''])[0], rid + '.py', dict(_base),
+                                         arrange=kw.get('arrange', True) is not False)
+                elif fn is None:
                     raise Refused('unknown command: %s. commands: %s' % (req['cmd'], ' '.join(sorted(_cmds))))
-                try:
-                    inspect.signature(fn).bind(*req.get('args', []), **kw)
-                except TypeError as e:
-                    raise Refused('%s: %s. usage: %s%s  %s' % (
-                        req['cmd'], e, req['cmd'], inspect.signature(fn), (fn.__doc__ or '').strip()))
-                if when is None:
-                    result = fn(*req.get('args', []), **kw)
                 else:
-                    if isinstance(when, bool) or isinstance(wait, bool) or not isinstance(wait, (int, float)):
-                        raise Refused('when takes a Python expression and wait a number of seconds: '
-                                      '--when "absTime.seconds % 38 > 9" --wait 60')
-                    result = _when(str(when), float(wait), fn, req.get('args', []), kw)
+                    try:
+                        inspect.signature(fn).bind(*req.get('args', []), **kw)
+                    except TypeError as e:
+                        raise Refused('%s: %s. usage: %s%s  %s' % (
+                            req['cmd'], e, req['cmd'], inspect.signature(fn), (fn.__doc__ or '').strip()))
+                    if when is None:
+                        result = fn(*req.get('args', []), **kw)
+                    else:
+                        if isinstance(when, bool) or isinstance(wait, bool) or not isinstance(wait, (int, float)):
+                            raise Refused('when takes a Python expression and wait a number of seconds: '
+                                          '--when "absTime.seconds % 38 > 9" --wait 60')
+                        result = _when(str(when), float(wait), fn, req.get('args', []), kw)
             else:
                 ns = dict(_base)
                 result = _run_script(src, name, ns)
@@ -2536,21 +2978,28 @@ def _arrange_made(before):
     for p, ops in by.values():
         names = set(o.name for o in ops)
         if [h for h in _overlaps(p) if h[0] in names or h[1] in names]:
+            was = dict((c.path, (c.nodeX, c.nodeY)) for c in p.children)
             if len(_kids(p)) == len(ops):
                 _layout(ops)
                 said = ''
             else:
                 said = _beside(p, ops) + _backward(ops)
+            moved = [(c, was[c.path]) for c in p.children if c.path in was and was[c.path] != (c.nodeX, c.nodeY)]
             out.append('note  %d OPs the script made in %s lay on top of one another or of others and were arranged '
-                       'along the wiring%s' % (len(ops), p.path, said))
+                       'along the wiring%s. To keep the places a script gives, run it with py --no-arrange, or set '
+                       'arrange = False in it' % (len(ops), p.path, said))
+            out.extend('  moved %s  %d,%d -> %d,%d' % (c.name, x, y, c.nodeX, c.nodeY) for c, (x, y) in moved[:20])
+            if len(moved) > 20:
+                out.append('  ... and %d more' % (len(moved) - 20))
         _claim(ops)
     return '\n'.join(out)
 
 
-def _run_script(src, name, ns):
+def _run_script(src, name, ns, arrange=True):
     """Run a script as one undo step. If it raises part-way, what it had already changed is undone,
     so a failed script leaves the project as it was. Only steps this script added to the undo history are
-    undone: some operations close the undo block early, and then a plain undo would take back earlier work."""
+    undone: some operations close the undo block early, and then a plain undo would take back earlier work.
+    arrange=False, or arrange = False set by the script, leaves the OPs it made where it put them."""
     try:
         undo = ui.undo
         before = len(undo.undoStack)
@@ -2563,7 +3012,7 @@ def _run_script(src, name, ns):
     ids = set(o.id for o in op('/').findChildren()) if makes else None
     try:
         exec(compile(src, name, 'exec'), ns)
-        if makes:
+        if makes and arrange and ns.get('arrange', True) is not False:
             try:
                 said = _arrange_made(ids)
             except Exception:
@@ -2607,6 +3056,7 @@ def _tick():
             _write_json(os.path.join(_out, 'alive.json'), {
                 'time': time.time(), 'frame': absTime.frame, 'toe': project.name, 'build': app.build,
                 'pid': os.getpid(), 'bin': getattr(app, 'binFolder', ''), 'loaded': _loaded,
+                'folder': getattr(project, 'folder', ''),
             })
     except Exception:
         print('touchdesigner-bridge:', traceback.format_exc())
