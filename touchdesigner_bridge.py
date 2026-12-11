@@ -101,6 +101,7 @@ def _source():
 
 _file, _sha1 = _source()
 _ticks = [0]
+_beat = [0.0]   # when the heartbeat was last written
 _pending = []  # requests that span several frames (generators)
 
 
@@ -2946,11 +2947,24 @@ _base = dict(globals())
 
 # ---- Receiving and running requests ----
 
-def _write_json(path, data):
+def _write_json(path, data, tries=20):
+    """Write a file whole, so that td.py never reads half of one. On Windows the file cannot be replaced while
+    td.py has it open, which it does for a moment to read the heartbeat: tried again a few times."""
     tmp = path + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as fp:
         json.dump(data, fp, ensure_ascii=False, default=repr)
-    os.replace(tmp, path)
+    for n in range(tries):
+        try:
+            os.replace(tmp, path)
+            return True
+        except PermissionError:
+            if n == tries - 1:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.001)
 
 
 def _reply(rid, t0, buf, result=None, error=None):
@@ -2976,11 +2990,30 @@ def _advance(job):
     return True
 
 
+_UNREADABLE_FRAMES = 300
+_unreadable = {}   # requests that could not be taken, and for how many frames
+_skipped = set()   # requests given up on
+
+
 def _start(name):
     path = os.path.join(_in, name)
-    with open(path, 'r', encoding='utf-8') as fp:
-        src = fp.read()
-    os.remove(path)
+    try:
+        with open(path, 'r', encoding='utf-8') as fp:
+            src = fp.read()
+        os.remove(path)
+    except OSError:
+        # td.py took the request back after its wait ran out, or on Windows the file is held for a moment by
+        # the rename that delivered it or by a virus scanner. Tried again on the next frame, and dropped
+        # after a few seconds, so that a file that stays locked neither runs twice nor fills the textport.
+        _unreadable[name] = _unreadable.get(name, 0) + 1
+        if not os.path.exists(path):
+            _unreadable.pop(name, None)
+        elif _unreadable[name] >= _UNREADABLE_FRAMES:
+            _unreadable.pop(name, None)
+            _skipped.add(name)
+            print('touchdesigner-bridge: gave up on %s, which could not be read or removed' % path)
+        return
+    _unreadable.pop(name, None)
     rid, ext = os.path.splitext(name)
     buf = io.StringIO()
     t0 = time.perf_counter()
@@ -3113,17 +3146,23 @@ def _tick():
     try:
         if _pending:
             _pending[:] = [j for j in _pending if not _advance(j)]
-        names = sorted(n for n in os.listdir(_in) if n.endswith(('.json', '.py')))
+        names = sorted(n for n in os.listdir(_in) if n.endswith(('.json', '.py')) and n not in _skipped)
         for name in names:
             _start(name)
         _ticks[0] += 1
-        if _ticks[0] % _HEARTBEAT_FRAMES == 1:
-            _write_json(os.path.join(_out, 'alive.json'), {
-                'time': time.time(), 'frame': absTime.frame, 'toe': project.name, 'build': app.build,
-                'pid': os.getpid(), 'bin': getattr(app, 'binFolder', ''), 'loaded': _loaded,
-                'file': _file, 'sha1': _sha1,
-                'folder': getattr(project, 'folder', ''),
-            })
+        # Every 60 frames, and at least once a second: at a few frames a second a heavy project would
+        # otherwise go quiet for longer than td.py waits before it calls a TD gone.
+        if _ticks[0] % _HEARTBEAT_FRAMES == 1 or time.time() - _beat[0] >= 1.0:
+            _beat[0] = time.time()
+            try:
+                _write_json(os.path.join(_out, 'alive.json'), {
+                    'time': time.time(), 'frame': absTime.frame, 'toe': project.name, 'build': app.build,
+                    'pid': os.getpid(), 'bin': getattr(app, 'binFolder', ''), 'loaded': _loaded,
+                    'file': _file, 'sha1': _sha1,
+                    'folder': getattr(project, 'folder', ''),
+                }, tries=1)
+            except PermissionError:
+                _beat[0] = 0.0      # td.py was reading the last one (Windows): written on the next frame instead
     except Exception:
         print('touchdesigner-bridge:', traceback.format_exc())
     if _state.gen == _gen:

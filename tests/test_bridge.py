@@ -85,6 +85,30 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(out['ok'], out['error'])
         return out['result']
 
+    def test_a_request_that_cannot_be_read_does_not_stop_the_others(self):
+        # On Windows a request can be locked for a moment (the rename that delivered it, a virus scanner) or
+        # taken back by td.py as TD opens it. A folder in its place stands for one that stays unreadable.
+        d = self.qdir()
+        os.makedirs(os.path.join(d, 'in', '0-locked.json'))
+        self.assertIn('noise1', self.ok('ls', '/project1'))
+        end = time.time() + 10
+        while '0-locked.json' not in self.ns['_skipped'] and time.time() < end:
+            time.sleep(0.05)
+        self.assertIn('0-locked.json', self.ns['_skipped'])
+        self.assertNotIn('0-locked.json', self.ns['_unreadable'])
+        self.assertIn('noise1', self.ok('ls', '/project1'))
+
+    def test_heartbeat_is_written_at_least_once_a_second(self):
+        alive = os.path.join(self.qdir(), 'out', 'alive.json')
+        self.ns['_HEARTBEAT_FRAMES'] = 10 ** 9           # a project at a few frames a second
+        self.ns['_beat'][0] = 0.0
+        before = os.path.getmtime(alive)
+        time.sleep(0.05)
+        end = time.time() + 5
+        while os.path.getmtime(alive) == before and time.time() < end:
+            time.sleep(0.05)
+        self.assertNotEqual(os.path.getmtime(alive), before)
+
     def test_loop_survives_paused_timeline(self):
         # With the default delayRef (root), delays do not advance while the timeline is paused.
         self.assertTrue(self.w.run_calls)
@@ -1618,7 +1642,11 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(toc(moved), ['.start', 'local.n'] + names + [''])
             self.assertEqual(td.loader_state(base, moved, bin_dir)[0], 'ok')
             self.assertEqual(td.toe_with_loader(base, moved, bin_dir)[0], 'already')
-            # With --relative the DAT looks at the path from the project's folder first.
+            # With --relative the DAT looks at the path from the project's folder first. From WSL the temp folder
+            # is inside WSL and the bridge may be on a Windows drive: no path leads between them, and none is written.
+            if td.bridge_relative(base, True) is None:
+                self.assertEqual(td.toe_with_loader(base, moved, bin_dir, relative=True)[0], 'already')
+                return
             self.assertEqual(td.toe_with_loader(base, moved, bin_dir, relative=True)[0], 'updated')
             work3 = os.path.join(base, 'w3')
             os.makedirs(work3)
@@ -1630,7 +1658,9 @@ class ClientTest(unittest.TestCase):
         bridge = os.path.join(ROOT, 'touchdesigner_bridge.py')
         # In the same git checkout as the bridge, the path from the project's folder is used by itself.
         self.assertEqual(td.bridge_relative(os.path.join(ROOT, 'tests')), '../touchdesigner_bridge.py')
-        with tempfile.TemporaryDirectory() as tmp:
+        # Beside the checkout, not in the temp folder: from WSL, or with the checkout on D: on Windows, the temp
+        # folder is on another drive, and no relative path leads from there.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(ROOT)) as tmp:
             self.assertIsNone(td.bridge_relative(tmp))
             rel = td.bridge_relative(tmp, force=True)
             self.assertEqual(os.path.normpath(os.path.join(os.path.realpath(tmp), rel)), os.path.realpath(bridge))
@@ -1650,7 +1680,8 @@ class ClientTest(unittest.TestCase):
     def test_loader_survives_a_quote_in_the_path(self):
         text = td.loader_text("it's/touchdesigner_bridge.py")
         compile(text, 'loader', 'exec')
-        self.assertEqual(td.loader_paths(text, '/proj')[0], ("it's/touchdesigner_bridge.py", "/proj/it's/touchdesigner_bridge.py"))
+        self.assertEqual(td.loader_paths(text, '/proj')[0],
+                         ("it's/touchdesigner_bridge.py", os.path.normpath("/proj/it's/touchdesigner_bridge.py")))
 
     def test_relative_path_is_not_written_across_drives_on_wsl(self):
         was = td.IS_WSL
@@ -1965,6 +1996,204 @@ class ClientTest(unittest.TestCase):
                     os.environ['WSL_DISTRO_NAME'] = distro
         finally:
             td.IS_WSL = old
+
+
+class WindowsAndWslTest(unittest.TestCase):
+    def patch(self, obj, name, value):
+        old = getattr(obj, name)
+        setattr(obj, name, value)
+        self.addCleanup(setattr, obj, name, old)
+
+    def env(self, **values):
+        old = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+        for k, v in values.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def main(self, *argv):
+        import contextlib
+        import io
+        self.patch(sys, 'argv', ['td.py'] + list(argv))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = td.run()
+        return code, out.getvalue(), err.getvalue()
+
+    def alive(self, base, pid, age, toe='show.toe'):
+        os.makedirs(os.path.join(base, str(pid), 'in'), exist_ok=True)
+        os.makedirs(os.path.join(base, str(pid), 'out'), exist_ok=True)
+        with open(os.path.join(base, str(pid), 'out', 'alive.json'), 'w') as fp:
+            json.dump({'time': time.time() - age, 'frame': 1, 'toe': toe, 'build': 'x', 'pid': pid}, fp)
+        return os.path.join(base, str(pid))
+
+    def test_drive_mount_root_comes_from_wsl_conf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = os.path.join(tmp, 'wsl.conf')
+            self.assertEqual(td._mount_root(conf), '/mnt/')                 # no file
+            for text, want in (('[boot]\nsystemd=true\n', '/mnt/'),
+                               ('[automount]\nroot = /\n', '/'),
+                               ('[automount]\nenabled=true\nroot="/win/"\n', '/win/'),
+                               ('[automount\nbroken', '/mnt/')):
+                with open(conf, 'w') as fp:
+                    fp.write(text)
+                self.assertEqual(td._mount_root(conf), want, text)
+        self.patch(td, 'IS_WSL', True)
+        self.patch(td, 'MNT', '/')
+        self.assertEqual(td.from_td('D:\\show\\a.toe'), '/d/show/a.toe')
+        self.assertEqual(td.to_local('saved: C:\\Temp\\x.png'), 'saved: /c/Temp/x.png')
+        self.assertEqual(td.bridge_relative.__name__, 'bridge_relative')
+        self.patch(td.os.path, 'realpath', lambda p: p)
+        self.patch(td, 'HERE', '/c/tools/touchdesigner-bridge')
+        self.assertEqual(td.bridge_relative('/c/show', force=True), '../tools/touchdesigner-bridge/touchdesigner_bridge.py')
+        self.assertIsNone(td.bridge_relative('/d/show', force=True))
+        self.assertIsNone(td.bridge_relative('/home/me/show', force=True))
+
+    def test_windows_folders_with_a_space_in_the_user_name(self):
+        store = {}
+        self.patch(td, '_cache', lambda update=None: (store.update(update or {}), dict(store))[1])
+        self.patch(td, 'IS_WSL', True)
+        self.patch(td, 'MNT', '/mnt/')
+        said = []
+
+        def run(cmd, **kw):
+            said.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, b'C:\\Users\\My Name\\AppData\\Local\\Temp\\\r\nC:\\Users\\My Name\r\n', b'')
+        self.patch(td.subprocess, 'run', run)
+        self.patch(td.os.path, 'isdir', lambda p: p == '/mnt/c/Users/My Name/AppData/Local/Temp/')
+        self.assertEqual(td._windows_dirs(), ('/mnt/c/Users/My Name/AppData/Local/Temp/', '/mnt/c/Users/My Name'))
+        self.assertEqual(len(said), 1)
+        self.assertEqual(td._windows_dirs()[1], '/mnt/c/Users/My Name')
+        self.assertEqual(len(said), 1)                                   # cached
+        # PowerShell cannot be started: said in one line, with what to set instead.
+        store.clear()
+
+        def fail(cmd, **kw):
+            raise FileNotFoundError(2, 'No such file', cmd[0])
+        self.patch(td.subprocess, 'run', fail)
+        with self.assertRaises(td.Refused) as e:
+            td._windows_dirs()
+        self.assertIn('TOUCHDESIGNER_BRIDGE_DIR', str(e.exception))
+
+    def test_bridge_dir_given_as_a_windows_path_is_read_on_wsl(self):
+        self.patch(td, 'IS_WSL', True)
+        self.patch(td, 'MNT', '/mnt/')
+        self.env(TOUCHDESIGNER_BRIDGE_DIR='D:\\td\\queue')
+        self.assertEqual(td.queue_dir(), '/mnt/d/td/queue')
+
+    def test_files_written_by_windows_powershell_are_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = os.path.join(tmp, 'a.py')
+            text = "result = op('/project1').name  # \u65e5\u672c\u8a9e\nprint(1)\n"
+            for data in (text.encode('utf-8'), b'\xef\xbb\xbf' + text.encode('utf-8'),
+                         b'\xff\xfe' + text.replace('\n', '\r\n').encode('utf-16-le'),
+                         text.replace('\n', '\r\n').encode('utf-8')):
+                with open(f, 'wb') as fp:
+                    fp.write(data)
+                self.assertEqual(td.read_text(f), text)
+                compile(td.read_text(f), f, 'exec')
+            with open(f, 'wb') as fp:
+                fp.write('\u65e5\u672c'.encode('cp932'))
+            with self.assertRaises(td.Refused):
+                td.read_text(f)
+            with self.assertRaises(td.Refused):
+                td.read_text(os.path.join(tmp, 'missing.py'))
+
+    def test_a_script_piped_with_a_byte_order_mark_compiles(self):
+        # Windows PowerShell pipes UTF-8 with a byte order mark when $OutputEncoding is UTF-8.
+        code = 'import td; td.utf8_stdio(); s = td.read_stdin(); compile(s, "x", "exec"); print(repr(s))'
+        out = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True,
+                             input=b'\xef\xbb\xbfresult = "\xe6\x97\xa5"\r\n')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.decode('utf-8').strip(), repr('result = "\u65e5"\n'))
+
+    def test_no_td_says_where_it_looked_and_which_td_went_quiet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.join(tmp, 'q')
+            d, why = td.pick(base)
+            self.assertIsNone(d)
+            self.assertIn(base, why)
+            self.assertIn('No TD has loaded the bridge', why)
+            self.alive(base, 41, 90, 'heavy.toe')
+            d, why = td.pick(base)
+            self.assertIn('heavy.toe (pid 41) last answered 90 s ago', why)
+            self.alive(base, 42, 0, 'live.toe')
+            d, why = td.pick(base, 'nothing')
+            self.assertIsNone(d)
+            self.assertIn('no TD matches --to nothing. running: live.toe (pid 42)', why)
+            self.assertTrue(td.pick(base)[0].endswith('42'))
+
+    def test_a_wsl_clock_that_drifted_does_not_hide_a_running_td(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.alive(tmp, 7, 3600)                       # by this clock an hour old; by Windows, just now
+            self.assertEqual(td.instances(tmp), [])
+            self.patch(td, 'IS_WSL', True)
+            self.patch(td, '_fs_now', lambda base: time.time() - 3600 + 1)
+            self.assertEqual([a['pid'] for _, a in td.instances(tmp)], [7])
+            self.assertIn('still running frames', td.no_answer(os.path.join(tmp, '7'), 30))
+
+    def test_no_answer_says_why(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self.alive(tmp, 9, 0, 'live.toe')
+            self.assertIn('--timeout', td.no_answer(d, 30))
+            d = self.alive(tmp, 9, 45, 'live.toe')
+            self.assertIn('has not run a frame for 45 s', td.no_answer(d, 30))
+            self.assertIn('has gone', td.no_answer(os.path.join(tmp, '10'), 30))
+            # A request to a TD whose folder has gone is not an error of its own.
+            self.assertIsNone(td.send(os.path.join(tmp, '10'), '.json', '{}', 0.1))
+
+    def test_reload_can_be_turned_off(self):
+        sent = []
+        self.patch(td, 'queue_dir', lambda: 'base')
+        self.patch(td, 'pick', lambda base, to=None: ('dir', None))
+        self.patch(td, 'bridge_is_stale', lambda d: 'the bridge in TD differed from touchdesigner_bridge.py')
+        self.patch(td, 'reload_bridge', lambda d, t: sent.append('reload') or {'ok': True})
+        self.patch(td, 'send', lambda d, ext, body, timeout: sent.append(json.loads(body)['cmd']) or {'ok': True, 'result': 'x'})
+        self.env(TOUCHDESIGNER_BRIDGE_RELOAD='0')
+        code, out, err = self.main('info')
+        self.assertEqual((code, sent), (0, ['info']))
+        self.assertIn('left as it is (TOUCHDESIGNER_BRIDGE_RELOAD=0)', err)
+        self.env(TOUCHDESIGNER_BRIDGE_RELOAD=None)
+        self.main('info')
+        self.assertEqual(sent, ['info', 'reload', 'info'])
+
+    def test_powershell_quotes_are_pointed_out(self):
+        self.patch(td, 'queue_dir', lambda: 'base')
+        self.patch(td, 'pick', lambda base, to=None: ('dir', None))
+        self.patch(td, 'bridge_is_stale', lambda d: '')
+        err_text = 'Traceback ...\nSyntaxError: invalid syntax'
+        self.patch(td, 'send', lambda d, ext, body, timeout: {'ok': False, 'error': err_text})
+        self.patch(td.os, 'name', 'nt')
+        self.assertIn('drops the double quotes', self.main('py', 'result = op(/project1).name')[2])
+        self.assertNotIn('drops the double quotes', self.main('ls', '/a')[2])
+        with tempfile.NamedTemporaryFile('w', suffix='.py', delete=False) as fp:
+            fp.write('x = (')
+        self.addCleanup(os.remove, fp.name)
+        self.assertNotIn('drops the double quotes', self.main('py', '--f', fp.name)[2])
+        self.assertIn('drops the double quotes', self.main('wait', '--when', 'op(/a)')[2])
+
+    def test_bad_timeout_and_missing_file_are_said_in_one_line(self):
+        self.patch(td, 'queue_dir', lambda: 'base')
+        self.patch(td, 'pick', lambda base, to=None: ('dir', None))
+        self.patch(td, 'bridge_is_stale', lambda d: '')
+        code, out, err = self.main('ls', '/a', '--timeout', 'soon')
+        self.assertEqual(code, 2)
+        self.assertIn('--timeout and --wait take a number of seconds', err)
+        code, out, err = self.main('py', '--f', os.path.join(ROOT, 'no-such-file.py'))
+        self.assertEqual(code, 2)
+        self.assertIn('cannot read', err)
+        self.assertNotIn('Traceback', err)
+
+    def test_timeout_says_why(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.alive(tmp, 5, 0)
+            self.patch(td, 'queue_dir', lambda: tmp)
+            self.patch(td, 'bridge_is_stale', lambda d: '')
+            code, out, err = self.main('info', '--timeout', '0.2')
+            self.assertEqual(code, 3)
+            self.assertIn('no answer within 0.2 s, though show.toe (pid 5) is still running frames', err)
 
 
 if __name__ == '__main__':
