@@ -56,6 +56,17 @@ Choosing the TD:
 - The TouchDesigner executable is looked for in `C:\Program Files\Derivative` on Windows and `/Applications` on macOS. Elsewhere, set `TOUCHDESIGNER_BIN` to its bin folder (on macOS, `TouchDesigner.app/Contents/MacOS`).
 - `open` uses the build the .toe was saved with, or a newer one when that is not installed. It never uses an older one: an older build drops what it does not know, such as every POP in a 2023 build, and saving loses it.
 
+## Windows and WSL
+
+The same `td.py` runs from PowerShell, Git Bash and WSL. On Windows, `python3` may be the Microsoft Store placeholder, which opens the Store instead of running anything; there, run `python td.py` or `py td.py` in place of the `python3 td.py` in this README.
+
+- Windows PowerShell 5.1, the `powershell` that comes with Windows, drops the double quotes inside an argument, so `py 'op("/project1")'` reaches Python as `op(/project1)`. PowerShell 7.2 and earlier do the same. Write the inner quotes as doubled single quotes (`'op(''/project1'')'`), pipe a here-string to `py -`, or save the script and pass `--f FILE`. When such code fails to compile, `td.py` points this out.
+- Windows PowerShell 5.1 turns Japanese text it pipes into `?` unless `$OutputEncoding = [Text.UTF8Encoding]::new($false)` was run first, and `td.py` cannot tell that this happened. A file given with `--f` is read whether it is UTF-8 with or without a byte order mark or UTF-16 (what `Out-File` and `>` write), and the byte order mark PowerShell puts in front of piped text is dropped. If Japanese output caught in a variable is garbled, run `[Console]::OutputEncoding = [Text.Encoding]::UTF8`.
+- From WSL, `td.py` asks Windows for its temp folder once through `powershell.exe`, keeps the answer in `~/.cache/touchdesigner-bridge.json`, and exchanges requests with TD there. No port is used, so the WSL networking mode (NAT or mirrored) and the firewall do not matter. Paths handed to TD are turned into Windows paths (`/mnt/d/show/a.toe` into `D:\show\a.toe`) and paths TD returns are turned back, also when `/etc/wsl.conf` mounts the drives somewhere other than `/mnt`.
+- When `powershell.exe` cannot be run from WSL, set `TOUCHDESIGNER_BRIDGE_DIR` to the `touchdesigner-bridge` folder in the Windows temp folder. Either `/mnt/c/...` or `C:\...` is accepted, so the same value can be shared with Windows through `WSLENV`.
+- A .toe inside the WSL file system opens, but `--relative` writes nothing for it, since no relative path leads from there to a Windows drive. `td.py` says so.
+- When no TD answers, `td.py` names the folder it looked in and each TD that stopped answering, with how long ago. A command that runs out of time says whether TD is still running frames, in which case a longer `--timeout` helps, or has stopped.
+
 ## Updating
 
 `td.py` does not update itself. Once an hour at most, a command asks the remote of the clone whether a newer version is out, and if so says how many commits it is behind, their titles, and the `git pull` line to run. Whether to pull is left to you or the agent.
@@ -63,6 +74,7 @@ Choosing the TD:
 - A TD whose bridge differs from the `touchdesigner_bridge.py` beside `td.py` is reloaded before the next command: after a pull, after you edit the file by hand, and when the .toe loaded an old copy from another folder. The two are compared by content, so it does not matter when TD loaded its copy.
 - Nothing is said when git is missing or the remote does not answer, for example offline.
 - Set `TOUCHDESIGNER_BRIDGE_UPDATE=0` to stop asking.
+- Two checkouts used against one TD would reload it in turn, each with its own copy. To use a TD that another checkout loaded without replacing its bridge, for example one that another person or agent is working in, set `TOUCHDESIGNER_BRIDGE_RELOAD=0`: `td.py` then only says that the two differ.
 
 ## Commands
 
@@ -200,6 +212,8 @@ It was checked on these:
 - TouchDesigner 2025.32460, Windows 11 (from WSL2)
 - TouchDesigner 2025.33230, macOS
 - TouchDesigner 2023.12600, Windows 11 (from WSL2). OP placement, `shot` and `tests/live.py` were not checked on it.
+
+On Windows 11 with TouchDesigner 2025.32460, read-only commands were also run against a running TD from Windows PowerShell 5.1, Git Bash and WSL2 (Ubuntu 22.04), and every kind of command against the stand-in in `tests/fake_td.py` from each of the three. The tests in `tests/` pass on Windows (Python 3.13) and WSL (Python 3.10).
 
 `panel` and `click` were checked on macOS and on Windows. Git Bash was used on Windows; that the paths are turned back where `EXEPATH` names Git's `bin` folder was checked only with tests that stand in for Git Bash.
 

@@ -56,6 +56,17 @@ exec(open(r'C:\path\to\touchdesigner-bridge\touchdesigner_bridge.py', encoding='
 - TD の実行ファイルは、Windows では `C:\Program Files\Derivative`、macOS では `/Applications` から検索します。別の場所にある場合は、`TOUCHDESIGNER_BIN` に bin フォルダを指定します（macOS では `TouchDesigner.app/Contents/MacOS`）。
 - `open` は .toe を保存したビルドで開き、そのビルドがインストールされていない場合はより新しいビルドを使用します。古いビルドは未対応の要素（2023 のビルドでは POP 全般）を読み飛ばし、そのまま保存するとデータが失われるので、古いビルドでは開きません。
 
+## Windows と WSL
+
+同じ `td.py` を PowerShell、Git Bash、WSL のどれからでも実行できます。Windows の `python3` は Microsoft Store を開くだけの仮のコマンドであることがあるので、その場合はこの README の `python3 td.py` を `python td.py` か `py td.py` に読み替えてください。
+
+- Windows に付属する Windows PowerShell 5.1 は、引数の中の二重引用符を取り除いてから渡すので、`py 'op("/project1")'` は Python に `op(/project1)` として届きます。PowerShell 7.2 以前も同じです。内側の引用符を二重にした単引用符（`'op(''/project1'')'`）で書くか、ヒアストリングを `py -` にパイプで渡すか、スクリプトをファイルに保存して `--f FILE` で渡してください。このようなコードがコンパイルできなかったときは、`td.py` がこのことを出力します。
+- Windows PowerShell 5.1 は、先に `$OutputEncoding = [Text.UTF8Encoding]::new($false)` を実行しておかないと、パイプで渡す日本語を `?` に置き換えます。`td.py` の側ではこれを検出できません。`--f` で渡すファイルは、BOM の有無を問わず UTF-8 でも、`Out-File` と `>` が書き出す UTF-16 でも読み込みます。PowerShell がパイプの先頭に付ける BOM は取り除きます。変数に受けた出力の日本語が文字化けする場合は、`[Console]::OutputEncoding = [Text.Encoding]::UTF8` を実行してください。
+- WSL から実行すると、`td.py` は `powershell.exe` で Windows の一時フォルダを一度だけ取得して `~/.cache/touchdesigner-bridge.json` に保存し、そのフォルダを介して TD とリクエストをやり取りします。ポートを使用しないので、WSL のネットワークモード（NAT かミラー）やファイアウォールの設定には左右されません。TD に渡すパスは Windows のパスに変換し（`/mnt/d/show/a.toe` は `D:\show\a.toe`）、TD が返すパスは WSL のパスに戻します。`/etc/wsl.conf` でドライブのマウント先を `/mnt` 以外にしている場合も、その設定に従います。
+- WSL から `powershell.exe` を実行できない場合は、Windows の一時フォルダにある `touchdesigner-bridge` フォルダを `TOUCHDESIGNER_BRIDGE_DIR` に指定してください。`/mnt/c/...` と `C:\...` のどちらの書き方でも受け付けるので、`WSLENV` で Windows と同じ値を共有できます。
+- WSL のファイルシステム内にある .toe も開けますが、そこから Windows のドライブへの相対パスは存在しないので、`--relative` を付けても相対パスは書き込みません。その場合は `td.py` がそのことを出力します。
+- 応答する TD がない場合、`td.py` は確認したフォルダと、応答が途絶えた TD とその経過時間を出力します。時間内に結果が返らなかった場合は、TD がフレームを進め続けているか（`--timeout` を延ばせば結果を受け取れます）、停止しているかを出力します。
+
 ## 更新
 
 `td.py` は自動では更新しません。最大で 1 時間に 1 回、コマンドの実行時に clone 元のリポジトリに新しい版があるかを確認し、ある場合は、遅れているコミットの数と題名、更新に使う `git pull` のコマンドを出力します。pull するかどうかは、利用者かエージェントが判断します。
@@ -63,6 +74,7 @@ exec(open(r'C:\path\to\touchdesigner-bridge\touchdesigner_bridge.py', encoding='
 - TD に読み込まれているブリッジが `td.py` と同じフォルダの `touchdesigner_bridge.py` と異なる場合は、次のコマンドの前に読み込み直します。pull した後、ファイルを手で編集した後、.toe が別のフォルダにある古い写しを読み込んだ場合が該当します。中身で比較するので、TD が読み込んだ時刻には左右されません。
 - git がない場合や、オフラインなどでリモートから応答がない場合は何も出力しません。
 - 確認を止める場合は、`TOUCHDESIGNER_BRIDGE_UPDATE=0` を設定します。
+- 1 つの TD に 2 つのリポジトリの `td.py` から接続すると、それぞれが自分の写しを交互に読み込み直します。ほかの人やエージェントが作業している TD のように、別のリポジトリから読み込まれたブリッジを差し替えずに使う場合は、`TOUCHDESIGNER_BRIDGE_RELOAD=0` を設定します。この場合、`td.py` は両者が異なることを出力するだけです。
 
 ## コマンド
 
@@ -200,6 +212,8 @@ Windows と macOS の TouchDesigner 2023 以降のビルドを対象にしてい
 - TouchDesigner 2025.32460、Windows 11（WSL2 から操作）
 - TouchDesigner 2025.33230、macOS
 - TouchDesigner 2023.12600、Windows 11（WSL2 から操作）。OP の配置、`shot`、`tests/live.py` は確認していません。
+
+Windows 11 と TouchDesigner 2025.32460 の環境では、Windows PowerShell 5.1、Git Bash、WSL2（Ubuntu 22.04）のそれぞれから、実行中の TD に読み取り専用のコマンドを実行し、`tests/fake_td.py` の模擬環境には全種類のコマンドを実行して確認しました。`tests/` のテストは Windows（Python 3.13）と WSL（Python 3.10）で通ります。
 
 `panel` と `click` は macOS と Windows で確認しました。Windows では Git Bash から操作しています。`EXEPATH` が Git の `bin` フォルダを指す環境でパスを戻せることは、Git Bash を模擬したテストでだけ確認しています。
 

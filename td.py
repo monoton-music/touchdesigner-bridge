@@ -95,6 +95,9 @@ The folder can be changed with the TOUCHDESIGNER_BRIDGE_DIR environment variable
 Output is UTF-8 on every system. In Git Bash on Windows, OP paths that Git Bash turned into C:/Program Files/Git/...
 are turned back (MSYS_NO_PATHCONV=1 is not needed).
 A git clone says when a newer version is out, checked at most once an hour; TOUCHDESIGNER_BRIDGE_UPDATE=0 turns that off.
+A TD whose bridge differs from the one beside td.py is reloaded first; TOUCHDESIGNER_BRIDGE_RELOAD=0 leaves it as it is
+  (for a TD that another checkout, person or agent loaded).
+Windows PowerShell 5.1 drops double quotes inside an argument: for py, pipe the code to py - or pass --f FILE.
 """
 import hashlib
 import json
@@ -120,6 +123,26 @@ def _is_wsl():
 IS_WSL = _is_wsl()
 
 
+class Refused(RuntimeError):
+    """A reason td.py cannot go on, said in one line instead of a traceback."""
+
+
+def _mount_root(conf='/etc/wsl.conf'):
+    """Where WSL mounts the Windows drives, with a slash at the end: /mnt/ unless [automount] root in
+    /etc/wsl.conf says otherwise (root = / puts C: at /c)."""
+    import configparser
+    p = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        p.read(conf, encoding='utf-8')
+        root = p.get('automount', 'root', fallback='/mnt/').strip().strip('"\'')
+    except (configparser.Error, OSError, UnicodeDecodeError):
+        root = '/mnt/'
+    return (root.rstrip('/') + '/') if root.startswith('/') else '/mnt/'
+
+
+MNT = _mount_root() if IS_WSL else '/mnt/'
+
+
 def _cache(update=None):
     path = os.path.expanduser('~/.cache/touchdesigner-bridge.json')
     try:
@@ -135,21 +158,40 @@ def _cache(update=None):
     return data
 
 
+def _powershell():
+    """powershell.exe from WSL: on PATH, or where Windows keeps it when the distribution leaves the Windows
+    folders off PATH (appendWindowsPath = false in /etc/wsl.conf)."""
+    import shutil
+    return shutil.which('powershell.exe') or MNT + 'c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+
+
 def _windows_dirs():
-    """Look up the Windows temp folder and home from WSL. Cached, because starting powershell is slow."""
+    """Look up the Windows temp folder and home from WSL. Cached, because starting powershell is slow.
+    One per line: a user name may hold a space. A cached temp folder that has gone is looked up again."""
     c = _cache()
-    if 'temp' not in c or 'home' not in c:
-        out = subprocess.run(
-            ['powershell.exe', '-NoProfile', '-Command', '[IO.Path]::GetTempPath(); $env:USERPROFILE'],
-            capture_output=True, text=True, cwd='/mnt/c').stdout.split()
-        c = _cache({'temp': to_local(out[0]), 'home': to_local(out[1])})
+    if 'temp' not in c or 'home' not in c or not os.path.isdir(c['temp']):
+        try:
+            r = subprocess.run(
+                [_powershell(), '-NoProfile', '-NonInteractive', '-Command',
+                 '[Console]::OutputEncoding = [Text.Encoding]::UTF8; [IO.Path]::GetTempPath(); $env:USERPROFILE'],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=30, cwd=MNT + 'c' if os.path.isdir(MNT + 'c') else None)
+            out = [x.strip() for x in r.stdout.decode('utf-8', 'replace').splitlines() if x.strip()]
+            detail = r.stderr.decode('utf-8', 'replace').strip()[:200] or 'no answer'
+        except (OSError, subprocess.SubprocessError) as e:
+            out, detail = [], str(e)
+        if len(out) < 2:
+            raise Refused(
+                'could not ask Windows for its temp folder from WSL (%s). Set TOUCHDESIGNER_BRIDGE_DIR to the '
+                'folder TD uses, such as %sc/Users/NAME/AppData/Local/Temp/touchdesigner-bridge' % (detail, MNT))
+        c = _cache({'temp': from_td(out[0]), 'home': from_td(out[1])})
     return c['temp'], c['home']
 
 
 def queue_dir():
     d = os.environ.get('TOUCHDESIGNER_BRIDGE_DIR')
     if d:
-        return d
+        # Shared with Windows through WSLENV, it arrives as C:\...: TD's own spelling of the same folder.
+        return from_td(d)
     if IS_WSL:
         return os.path.join(_windows_dirs()[0], 'touchdesigner-bridge')
     # On Windows and macOS, the temp folder of the user running TD is visible as is.
@@ -220,7 +262,8 @@ def _same_file(td_path, local):
     if IS_WSL or os.name == 'nt':
         def norm(p):
             return posixpath.normpath(p.replace('\\', '/')).lower()
-        return norm(td_path) == norm(to_td(local))
+        # TD gives a Windows path; a bridge loaded through a path inside WSL may come back in its local form.
+        return norm(td_path) == norm(to_td(local)) or norm(from_td(td_path)) == norm(local)
     return os.path.realpath(td_path) == os.path.realpath(local)
 
 
@@ -321,7 +364,7 @@ def shot(d, comp, file, timeout):
         # Show that COMP in the network editor, framed, before the picture is taken.
         out = send(d, '.json', json.dumps({'cmd': 'show', 'args': [comp], 'kw': {}}), timeout)
         if out is None or not out['ok']:
-            return 1, (out or {}).get('error', 'timeout')
+            return 1, ((out or {}).get('error') or no_answer(d, timeout))
         time.sleep(0.5)     # the editor redraws on a later frame
     if sys.platform != 'darwin':
         # On Windows (and from WSL) TD takes the picture of its own window: a shell reached over SSH has no
@@ -329,7 +372,7 @@ def shot(d, comp, file, timeout):
         kw = {'file': to_td(file)} if file else {}
         out = send(d, '.json', json.dumps({'cmd': 'window', 'args': [], 'kw': kw}), timeout)
         if out is None or not out['ok']:
-            return 1, (out or {}).get('error', 'timeout')
+            return 1, ((out or {}).get('error') or no_answer(d, timeout))
         return 0, to_local(out['result'])
     wid = mac_window(int(os.path.basename(d)))
     if wid is None:
@@ -349,7 +392,7 @@ def panel_mac(d, path, file, timeout):
     before = set(w[0] for w in mac_windows(pid))
     out = send(d, '.json', json.dumps({'cmd': 'viewer', 'args': [path], 'kw': {}}), timeout)
     if out is None or not out['ok']:
-        return 1, (out or {}).get('error', 'timeout')
+        return 1, ((out or {}).get('error') or no_answer(d, timeout))
     perform = out['result'] == 'perform'
     try:
         wid, end = None, time.time() + 5
@@ -390,7 +433,7 @@ def to_td(path):
 def from_td(path):
     """Convert a path returned by TD to a local path. A path with spaces is treated as one path."""
     m = re.match(r'^([A-Za-z]):[\\/](.*)$', path) if IS_WSL else None
-    return '/mnt/%s/%s' % (m.group(1).lower(), m.group(2).replace('\\', '/')) if m else path
+    return '%s%s/%s' % (MNT, m.group(1).lower(), m.group(2).replace('\\', '/')) if m else path
 
 
 def _build_of(path):
@@ -405,7 +448,7 @@ def installed_bins():
         # The app is named with its build (TouchDesigner 2025.33230.app); the tools sit in Contents/MacOS.
         found = glob.glob('/Applications/TouchDesigner*.app/Contents/MacOS')
     else:
-        root = '/mnt/c/Program Files' if IS_WSL else os.environ.get('ProgramFiles', r'C:\Program Files')
+        root = MNT + 'c/Program Files' if IS_WSL else os.environ.get('ProgramFiles', r'C:\Program Files')
         found = glob.glob(os.path.join(root, 'Derivative', 'TouchDesigner*', 'bin'))
     return sorted(found, key=_build_of)
 
@@ -498,7 +541,9 @@ def bridge_relative(toe_dir, force=False):
     if IS_WSL:
         # TD reads the path on Windows, where /mnt/c and /mnt/d are separate drives and the WSL file system is
         # another one again: a path that climbs from one to the other means nothing there.
-        top = lambda p: p.split('/')[2].lower() if p.startswith('/mnt/') and len(p.split('/')) > 2 else None
+        def top(p):
+            rest = p[len(MNT):].split('/') if p.startswith(MNT) else []
+            return rest[0].lower() if len(rest) > 1 and len(rest[0]) == 1 else None
         if top(bridge) is None or top(bridge) != top(folder):
             return None
     try:
@@ -548,6 +593,12 @@ def loader_files(rel=None):
     ]
 
 
+def _const(node):
+    """The value of a constant in a syntax tree. ast.Str of Python 3.7 holds it in .s, which later versions
+    warn about when it is only asked for."""
+    return node.value if hasattr(node, 'value') else getattr(node, 's', None)
+
+
 def loader_paths(text, toe_dir):
     """Where the text of a loader DAT looks for the bridge, as paths on this computer: a path relative to the
     project's folder is joined to toe_dir. Returns (as written, as seen here) pairs."""
@@ -563,12 +614,12 @@ def loader_paths(text, toe_dir):
         if isinstance(node, ast.Call) and len(node.args) == 2 and isinstance(node.args[0], ast.Attribute) \
                 and node.args[0].attr == 'folder':
             arg = node.args[1]
-            value = getattr(arg, 'value', getattr(arg, 's', None))
+            value = _const(arg)
             if isinstance(value, str):
                 inside.add(id(arg))
                 out.append((value, os.path.normpath(os.path.join(toe_dir, value))))
     for node in ast.walk(tree):
-        value = getattr(node, 'value', getattr(node, 's', None)) if type(node).__name__ in ('Constant', 'Str') else None
+        value = _const(node) if type(node).__name__ in ('Constant', 'Str') else None
         if isinstance(value, str) and id(node) not in inside and value.lower().endswith('.py'):
             out.append((value, from_td(value)))
     return out
@@ -714,8 +765,29 @@ def copy_to_clipboard(text):
     return False
 
 
-def instances(base):
-    """The TDs that are responding, as (folder, state) pairs. Each TD process has its own folder."""
+ALIVE_SECONDS = 10   # a heartbeat older than this means the TD is not answering
+
+
+def _fs_now(base):
+    """The time by the clock of the file system that holds base: the modification time of a file written there
+    now. From WSL the queue is on Windows, and a WSL clock that has drifted (it can, after the computer sleeps)
+    would call every heartbeat old. None when nothing can be written there."""
+    probe = os.path.join(base, '.clock-%d' % os.getpid())
+    try:
+        with open(probe, 'w') as fp:
+            fp.write('')
+        return os.path.getmtime(probe)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.remove(probe)
+        except OSError:
+            pass
+
+
+def heartbeats(base):
+    """Every TD that has written a heartbeat in base, alive or not, as (folder, state, seconds since) triples."""
     found = []
     try:
         names = sorted(os.listdir(base))
@@ -737,22 +809,57 @@ def instances(base):
             except (OSError, ValueError):
                 pass
             time.sleep(0.03)
-        if a is None:
-            continue
-        if time.time() - a['time'] < 10:
-            found.append((d, a))
+        if isinstance(a, dict) and isinstance(a.get('time'), (int, float)):
+            found.append((d, a, time.time() - a['time']))
+    if IS_WSL and any(not 0 <= age < ALIVE_SECONDS for _, _, age in found):
+        now = _fs_now(base)
+        if now is not None:
+            found = [(d, a, now - a['time']) for d, a, _ in found]
     return found
+
+
+def instances(base):
+    """The TDs that are responding, as (folder, state) pairs. Each TD process has its own folder."""
+    # A little ahead is a clock that differs by a moment, not a TD from the future.
+    return [(d, a) for d, a, age in heartbeats(base) if -ALIVE_SECONDS < age < ALIVE_SECONDS]
+
+
+def _ago(seconds):
+    seconds = max(0, int(round(seconds)))
+    return '%d s' % seconds if seconds < 120 else '%d min' % (seconds // 60) if seconds < 7200 else '%d h' % (seconds // 3600)
+
+
+def not_responding(base, to=None):
+    """Why no TD can be picked: where td.py looked, and the TDs that stopped answering and when."""
+    gone = sorted(((age, a) for _, a, age in heartbeats(base) if not -ALIVE_SECONDS < age < ALIVE_SECONDS),
+                  key=lambda x: x[0])
+    lines = ['TD is not responding (looked in %s).' % base]
+    for age, a in gone[:3]:
+        lines.append('  %s (pid %s) last answered %s ago: it is busy (a long cook, a dialog box), paused in the '
+                     'debugger, or closed' % (a.get('toe'), a.get('pid'), _ago(age)))
+    if not os.path.isdir(base):
+        lines.append('  No TD has loaded the bridge on this computer yet.')
+    elif IS_WSL and not os.environ.get('TOUCHDESIGNER_BRIDGE_DIR'):
+        lines.append('  From WSL this is the Windows temp folder; a TD started with another TEMP, or with '
+                     'TOUCHDESIGNER_BRIDGE_DIR set, answers elsewhere.')
+    lines.append('  td.py open FILE.toe launches TD with the bridge; td.py setup prints the line to paste into the '
+                 'textport of a TD that is already open.')
+    return '\n'.join(lines)
 
 
 def pick(base, to=None):
     """Pick one target. to is part of a .toe name or a pid. Returns the reason when none can be picked."""
     found = instances(base)
+    every = found
     if to is not None:
-        found = [(d, a) for d, a in found if str(to) == str(a.get('pid')) or str(to).lower() in a['toe'].lower()]
+        found = [(d, a) for d, a in found if str(to) == str(a.get('pid')) or str(to).lower() in str(a.get('toe', '')).lower()]
     if len(found) == 1:
         return found[0][0], None
     if not found:
-        return None, 'TD is not responding. td.py setup prints the line to paste into the textport.'
+        if every:
+            return None, 'no TD matches --to %s. running: %s' % (to, ', '.join(
+                '%s (pid %s)' % (a.get('toe'), a.get('pid')) for d, a in every))
+        return None, not_responding(base, to)
     return None, 'multiple TDs. choose with --to: ' + ', '.join('%s (pid %s)' % (a['toe'], a.get('pid')) for d, a in found)
 
 
@@ -793,15 +900,18 @@ def to_local(text):
         text = re.sub(r'\\\\wsl(?:\.localhost|\$)\\%s((?:\\[^\s"\\]+)*)' % re.escape(distro),
                       lambda m: m.group(1).replace('\\', '/') or '/', text, flags=re.I)
     return re.sub(r'\b([A-Za-z]):\\([^\s"]*)',
-                  lambda m: '/mnt/%s/%s' % (m.group(1).lower(), m.group(2).replace('\\', '/')), text)
+                  lambda m: '%s%s/%s' % (MNT, m.group(1).lower(), m.group(2).replace('\\', '/')), text)
 
 
 def send(d, ext, body, timeout):
     rid = '%d-%s' % (time.time() * 1000, uuid.uuid4().hex[:6])
     req = os.path.join(d, 'in', rid + ext)
-    with open(req + '.tmp', 'w', encoding='utf-8') as fp:
-        fp.write(body)
-    os.replace(req + '.tmp', req)
+    try:
+        with open(req + '.tmp', 'w', encoding='utf-8') as fp:
+            fp.write(body)
+        os.replace(req + '.tmp', req)
+    except OSError:
+        return None     # the TD has gone and its folder with it; no_answer says so
     res = os.path.join(d, 'out', rid + '.json')
     end = time.time() + timeout
     while time.time() < end:
@@ -820,15 +930,64 @@ def send(d, ext, body, timeout):
     return None
 
 
+def no_answer(d, timeout):
+    """Why a request sent to the TD in d got no answer within timeout seconds."""
+    try:
+        with open(os.path.join(d, 'out', 'alive.json'), encoding='utf-8') as fp:
+            a = json.load(fp)
+        age = time.time() - a['time']
+        if IS_WSL and not 0 <= age < ALIVE_SECONDS:
+            now = _fs_now(os.path.dirname(d))
+            age = age if now is None else now - a['time']
+    except (OSError, ValueError, KeyError, TypeError):
+        return 'no answer: the TD (pid %s) has gone. td.py status lists the TDs that respond' % os.path.basename(d)
+    if age < ALIVE_SECONDS:
+        return ('no answer within %g s, though %s (pid %s) is still running frames. The request may take longer: '
+                'give more time with --timeout S' % (timeout, a.get('toe'), a.get('pid')))
+    return ('no answer within %g s: %s (pid %s) has not run a frame for %s. It is busy (a long cook, a dialog box), '
+            'paused in the debugger, or closed' % (timeout, a.get('toe'), a.get('pid'), _ago(age)))
+
+
 def utf8_stdio():
     """Read and write UTF-8 whatever the console's code page. On Windows Python otherwise writes cp1252 (or the
     local code page) and stops with UnicodeEncodeError at the first Japanese comment in a DAT, and reads a
     script piped to py - in that code page too."""
     for stream in (sys.stdout, sys.stderr, sys.stdin):
         try:
-            stream.reconfigure(encoding='utf-8', errors='replace' if stream is not sys.stdin else 'strict')
+            # utf-8-sig on stdin: Windows PowerShell puts a byte order mark in front of what it pipes to a
+            # program when $OutputEncoding is UTF-8, and Python cannot compile a script that starts with one.
+            stream.reconfigure(encoding='utf-8-sig' if stream is sys.stdin else 'utf-8',
+                               errors='replace' if stream is not sys.stdin else 'strict')
         except (AttributeError, ValueError, OSError):
             pass
+
+
+def read_text(path):
+    """A script, DAT text or build spec from a file. Windows PowerShell 5.1 writes UTF-8 with a byte order
+    mark (Set-Content -Encoding utf8) or UTF-16 (Out-File and >); both are read as written."""
+    try:
+        with open(path, 'rb') as fp:
+            data = fp.read()
+    except OSError as e:
+        raise Refused('cannot read %s: %s' % (path, e.strerror or e))
+    if data.startswith((b'\xff\xfe', b'\xfe\xff')):
+        text = data.decode('utf-16')
+    else:
+        try:
+            text = data.decode('utf-8-sig')
+        except UnicodeDecodeError as e:
+            raise Refused('%s is not UTF-8 (%s). Save it as UTF-8' % (path, e))
+    return text.replace('\r\n', '\n')
+
+
+def read_stdin():
+    """The script or text piped in, without a byte order mark and with \\n line ends."""
+    try:
+        text = sys.stdin.read()
+    except UnicodeDecodeError as e:
+        raise Refused('what was piped in is not UTF-8 (%s). In Windows PowerShell 5.1, run '
+                         '$OutputEncoding = [Text.UTF8Encoding]::new($false) first, or pass the file with --f' % e)
+    return text.lstrip('\ufeff').replace('\r\n', '\n')
 
 
 def _msys_dir(path):
@@ -943,9 +1102,13 @@ def main():
         return 0 if found else 1
 
     args, kw = parse(rest)
-    timeout = float(kw.pop('timeout', 30))
-    if 'when' in kw and cmd not in ('open', 'install', 'py'):
-        timeout += float(kw.get('wait', 60))     # the TD side holds the command until the moment comes
+    try:
+        timeout = float(kw.pop('timeout', 30))
+        if 'when' in kw and cmd not in ('open', 'install', 'py'):
+            timeout += float(kw.get('wait', 60))     # the TD side holds the command until the moment comes
+    except (TypeError, ValueError):
+        print('--timeout and --wait take a number of seconds', file=sys.stderr)
+        return 2
     if cmd in ('open', 'install') and args:
         # With the loader DAT in the .toe, just opening it connects. This works without TD running.
         file = args[0]
@@ -974,6 +1137,9 @@ def main():
                           file=sys.stderr)
                 state = 'kept ' + looked
             else:
+                if kw.get('relative') and bridge_relative(os.path.dirname(os.path.abspath(file)), True) is None:
+                    print('note  --relative left out: the bridge and %s are on different drives, or one of them is '
+                          'inside WSL, so no path leads from one to the other on Windows' % file, file=sys.stderr)
                 state, was = toe_with_loader(base, file, bin_dir, relative=bool(kw.get('relative')))
         except (RuntimeError, OSError) as e:
             print(e, file=sys.stderr)
@@ -1014,7 +1180,10 @@ def main():
         print(why, file=sys.stderr)
         return 2
     stale = cmd not in ('reload', 'stop', 'uninstall') and bridge_is_stale(d)
-    if stale:
+    if stale and os.environ.get('TOUCHDESIGNER_BRIDGE_RELOAD') == '0':
+        # Someone else's TD, or another checkout in use against the same TD: leave its bridge as it is.
+        print('touchdesigner-bridge: %s; left as it is (TOUCHDESIGNER_BRIDGE_RELOAD=0)' % stale, file=sys.stderr)
+    elif stale:
         out = reload_bridge(d, timeout)
         print('touchdesigner-bridge: %s: ' % stale +
               ('reloaded' if out and out['ok'] else 'reload failed, run td.py reload'), file=sys.stderr)
@@ -1030,17 +1199,16 @@ def main():
             # The picture is taken here, so the moment is waited for first, inside TD, as --when does.
             out = send(d, '.json', json.dumps({'cmd': 'wait', 'args': [], 'kw': {'when': kw['when'], 'wait': kw.get('wait', 60)}}), timeout)
             if out is None or not out['ok']:
-                print((out or {}).get('error', 'timeout'), file=sys.stderr)
+                print(((out or {}).get('error') or no_answer(d, timeout)), file=sys.stderr)
                 return 1
         code, said = panel_mac(d, args[0], kw.get('file'), timeout)
         print(said, file=sys.stderr if code else sys.stdout)
         return code
     if cmd == 'py':
         if 'f' in kw:
-            with open(kw['f'], encoding='utf-8') as fp:
-                code = fp.read()
+            code = read_text(kw['f'])
         elif args and args[0] == '-':
-            code = sys.stdin.read()
+            code = read_stdin()
         elif args:
             code = args[0]
         else:
@@ -1082,27 +1250,29 @@ def main():
         elif cmd in ('write', 'build'):
             key = 'text' if cmd == 'write' else 'spec'
             if 'f' in kw:
-                with open(kw.pop('f'), encoding='utf-8') as fp:
-                    kw[key] = fp.read()
+                kw[key] = read_text(kw.pop('f'))
             elif len(args) > 1 and args[1] == '-':
-                kw[key] = sys.stdin.read()
+                kw[key] = read_stdin()
                 args = args[:1]
         elif cmd in ('top', 'motion') and isinstance(kw.get('file'), str):
             # TD writes the file, so give it a path it can see.
             kw['file'] = to_td(kw['file'])
         elif cmd == 'reload':
             out = reload_bridge(d, timeout)
-            print(out['result'] if out and out['ok'] else (out or {}).get('error', 'timeout'))
+            print(out['result'] if out and out['ok'] else ((out or {}).get('error') or no_answer(d, timeout)))
             return 0 if out and out['ok'] else 1
         out = send(d, '.json', json.dumps({'cmd': cmd, 'args': args, 'kw': kw}), timeout)
 
     if out is None:
-        print('timeout', file=sys.stderr)
+        print(no_answer(d, timeout), file=sys.stderr)
         return 3
     if out.get('stdout'):
         sys.stdout.write(to_local(out['stdout']))
     if not out['ok']:
         sys.stderr.write(out['error'].rstrip('\n') + '\n')
+        typed = (cmd == 'py' and 'f' not in kw and args[:1] != ['-']) or 'when' in kw
+        if os.name == 'nt' and typed and 'SyntaxError' in out['error']:
+            print(QUOTES_HINT, file=sys.stderr)
         return 1
     r = out.get('result')
     if r is not None:
@@ -1114,5 +1284,20 @@ def main():
     return 0
 
 
+# Windows PowerShell 5.1 (and PowerShell before 7.3) passes an argument to a program without the double quotes
+# inside it, so py 'op("/project1")' arrives as op(/project1).
+QUOTES_HINT = ('note  if this was typed in Windows PowerShell 5.1: it drops the double quotes inside an argument, so '
+               'op("/a") arrives as op(/a). Use single quotes inside (\'op(\'\'/a\'\')\'), pipe the code to py -, '
+               'or save it and pass --f FILE')
+
+
+def run():
+    try:
+        return main()
+    except Refused as e:
+        print(e, file=sys.stderr)
+        return 2
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(run())
