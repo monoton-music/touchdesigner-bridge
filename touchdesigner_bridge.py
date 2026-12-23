@@ -21,11 +21,13 @@ import hashlib
 import html
 import inspect
 import io
+import itertools
 import json
 import linecache
 import math
 import os
 import re
+import shlex
 import sys
 import tempfile
 import time
@@ -184,10 +186,14 @@ def _par(o, name):
             except Exception:
                 p = None
     if p is None:
-        near = difflib.get_close_matches(name, [q.name for q in o.pars('*')], 6, 0.4)
-        raise Refused('no such par: %s on %s. near: %s (td.py parinfo %s)' % (
-            name, o.path, ' '.join(near) or '-', o.path))
+        raise _no_par(o, name)
     return p
+
+
+def _no_par(o, name):
+    near = difflib.get_close_matches(name, [q.name for q in o.pars('*')], 6, 0.4)
+    return Refused('no such par: %s on %s. near: %s (td.py parinfo %s)' % (
+        name, o.path, ' '.join(near) or '-', o.path))
 
 
 def _clip(lines, limit):
@@ -414,19 +420,61 @@ def _bad_pixels(o):
     return '%d of %d pixels are not finite (NaN or infinite)' % (n, a.shape[0] * a.shape[1])
 
 
+def _flat(values):
+    """The numbers in a list of points: plain numbers, or a tuple or vector for each point."""
+    for v in values:
+        if isinstance(v, (int, float)):
+            yield v
+        else:
+            yield from v
+
+
+def _bad_points(o):
+    """How many values of a SOP's or POP's points are not finite, by attribute, as text, or ''. A generator: it reads
+    a part of the points per frame, because each value passes through Python."""
+    bad = []
+    if o.family == 'POP':
+        for name in [a.name for a in o.pointAttributes]:
+            i, n, count = 0, 0, int(o.numPoints())
+            while i < count:
+                vals = o.points(name, startIndex=i, count=min(30000, count - i))
+                if not len(vals):
+                    break           # fewer points than a moment ago
+                n += sum(1 for v in _flat(vals) if not math.isfinite(v))
+                i += len(vals)
+                yield
+            if n:
+                bad.append('%s (%d values)' % (name, n))
+    else:
+        names, i, found = [(a.name, int(a.size)) for a in o.pointAttribs], 0, {}
+        count = o.numPoints             # taken once: a SOP that grows would never be read to its end
+        while i < count:
+            for pt in itertools.islice(o.points, i, i + 5000):
+                for name, vals in [('P', (pt.x, pt.y, pt.z))] + [
+                        (a, [getattr(pt, a)[k] for k in range(size)]) for a, size in names]:
+                    for v in vals:
+                        if isinstance(v, float) and not math.isfinite(v):
+                            found[name] = found.get(name, 0) + 1
+            i += 5000
+            yield
+        bad = ['%s (%d values)' % kv for kv in found.items()]
+    return 'points are not finite (NaN or infinite): %s' % ', '.join(bad) if bad else ''
+
+
 def c_nan(path='/', all=False, limit=30):
     """Values that are not finite (NaN or infinite) and where they start: CHOP channels, parameters driven by an
-    expression, a bind or an export, and TOPs in a float format. Of the OPs under a COMP, those that cook now are read
-    (--all: every one); of a single OP, it and all it is made from. One TOP is read back per frame."""
+    expression, a bind or an export, TOPs in a float format, and the points of SOPs and POPs. Of the OPs under a COMP,
+    those that cook now are read (--all: every one); of a single OP, it and all it is made from. One TOP, or a part of
+    the points of one OP, is read per frame."""
     o = _o(path)
     if o.isCOMP:
         ops, whole = [o] + list(o.findChildren()), False
     else:
         ops, whole = [o], True
     now = absTime.frame
-    queue = [k for k in ops if all or whole or k.family not in ('TOP', 'CHOP') or k.cookAbsFrame >= now - 2]
+    queue = [k for k in ops if all or whole or k.family not in ('TOP', 'CHOP', 'SOP', 'POP') or k.cookAbsFrame >= now - 2]
     idle = len(ops) - len(queue)
-    seen, bad, unread, count = set(k.path for k in queue), {}, [], {'TOP': 0, 'CHOP': 0}
+    seen, bad, unread, count = set(k.path for k in queue), {}, [], {'TOP': 0, 'CHOP': 0, 'points': 0}
     t0 = time.perf_counter()
     while queue:
         k = queue.pop(0)
@@ -440,6 +488,10 @@ def c_nan(path='/', all=False, limit=30):
                 count['TOP'] += 1
                 said.append(_bad_pixels(k))
                 yield
+                t0 = time.perf_counter()
+            elif k.family in ('SOP', 'POP'):
+                count['points'] += 1
+                said.append((yield from _bad_points(k)))
                 t0 = time.perf_counter()
             said = [t for t in said if t]
         except Exception as e:
@@ -457,7 +509,8 @@ def c_nan(path='/', all=False, limit=30):
             yield
             t0 = time.perf_counter()
     lines = []
-    read = 'read %d float TOPs, %d CHOPs and the driven parameters of %d OPs' % (count['TOP'], count['CHOP'], len(seen))
+    read = 'read %d float TOPs, %d CHOPs, the points of %d SOPs and POPs, and the driven parameters of %d OPs' % (
+        count['TOP'], count['CHOP'], count['points'], len(seen))
     if idle:
         read += '; %d that are not cooking were left out (--all reads them)' % idle
     if unread:
@@ -993,13 +1046,13 @@ def _sources(x):
     found = [i for i in (getattr(x, 'inputs', []) or []) if i is not None]
     try:
         for p in x.pars():
-            if getattr(p, 'style', '') in ('TOP', 'CHOP'):
+            if getattr(p, 'style', '') in ('TOP', 'CHOP', 'SOP', 'POP'):
                 v = p.eval()
                 if v is not None and hasattr(v, 'path'):
                     found.append(v)
     except Exception:
         pass
-    if getattr(x, 'OPType', '') in ('inTOP', 'inCHOP'):
+    if getattr(x, 'OPType', '') in ('inTOP', 'inCHOP', 'inSOP', 'inPOP'):
         up = _up(x)
         found.extend(i for i in (getattr(up, 'inputs', []) or []) if i is not None)
     return found
@@ -1147,10 +1200,10 @@ def c_sheet(path, *at, **kw):
     return '\n'.join(said + ['sheet  %s  (%d shots, numbered, left to right, top to bottom)' % (file, len(shots))])
 
 
-def c_record(path, seconds=3, file=None, codec=None):
+def c_record(path, seconds=3, file=None, codec=None, audio=None):
     """Record a TOP to a movie file for a number of seconds, for a person to watch. A Movie File Out TOP is
     made next to the TOP for the length of the recording and removed afterwards. The project keeps running
-    at its own rate while it records."""
+    at its own rate while it records. audio names a CHOP whose sound goes into the movie."""
     o = _need(_o(path), 'TOP')
     try:
         seconds = float(seconds)
@@ -1158,6 +1211,13 @@ def c_record(path, seconds=3, file=None, codec=None):
         seconds = 0
     if isinstance(seconds, bool) or not 0 < seconds <= 600:
         raise Refused('seconds is how long to record, more than 0 and at most 600')
+    return (yield from _record(o, file, codec, audio, lambda t: t >= seconds))
+
+
+def _record(o, file, codec, audio, finished):
+    """Record a TOP until finished(seconds since the start) is true. It is asked once a frame, the first time with 0
+    just before the recording starts, so that what it does at 0 is in the first picture."""
+    sound = _need(_o(audio), 'CHOP') if audio else None
     fell = None
     m = _up(o).create('moviefileoutTOP', 'bridge_record')
     try:
@@ -1176,35 +1236,40 @@ def c_record(path, seconds=3, file=None, codec=None):
         if os.path.exists(file):
             os.remove(file)
         m.inputConnectors[0].connect(o.outputConnectors[0])
-        m.par.videocodec.val = codec
-        m.par.file.mode = ParMode.CONSTANT
-        m.par.file.val = file
-        t0 = time.perf_counter()
-        f0 = absTime.frame
-        m.par.record.val = True
-        yield
-        problem = m.errors()
-        if problem and codec == 'h264' and ('mjpa' in codecs or 'mpeg4' in codecs):
-            # H.264 goes through the graphics card's encoder, and a Non-Commercial license may not use it.
-            # Without it, fall back to Motion JPEG and say why.
-            fell = re.sub(r'^(Error|Warning):\s*|\s*\(/[^()]*\)$', '', problem.strip().splitlines()[-1].strip())
-            m.par.record.val = False
-            # An .mp4 stays an .mp4 with MPEG-4 Part 2, which needs no license; Motion JPEG goes in a .mov.
-            mp4 = os.path.splitext(file)[1].lower() in ('.mp4', '.m4v')
-            if 'mpeg4' in codecs and (mp4 or 'mjpa' not in codecs):
-                codec = 'mpeg4'
-            else:
-                codec, file = 'mjpa', os.path.splitext(file)[0] + '.mov'
+
+        finished(0.0)
+        sounds = [{'.mov': 'pcm16', '.webm': 'opus'}.get(os.path.splitext(file)[1].lower(), 'aac')]
+        while True:
             m.par.videocodec.val = codec
+            m.par.file.mode = ParMode.CONSTANT
             m.par.file.val = file
-            yield
-            t0, f0 = time.perf_counter(), absTime.frame
+            if sound is not None:
+                m.par.audiochop.val = sound.path
+                m.par.audiocodec.val = sounds[-1]
+            t0, f0, s0 = time.perf_counter(), absTime.frame, absTime.seconds
             m.par.record.val = True
             yield
             problem = m.errors()
-        if problem:
-            raise Refused('cannot record %s: %s' % (o.path, problem.strip().splitlines()[-1]))
-        while time.perf_counter() - t0 < seconds:
+            if not problem:
+                break
+            if sound is not None and sounds == ['aac'] and 'AAC' in problem:
+                sounds.append('mp3')        # not every build can write AAC, and an .mp4 takes MP3 too
+            elif codec == 'h264' and ('mjpa' in codecs or 'mpeg4' in codecs):
+                # H.264 goes through the graphics card's encoder, and a Non-Commercial license may not use it.
+                # Without it, fall back to Motion JPEG and say why.
+                fell = re.sub(r'^(Error|Warning):\s*|\s*\(/[^()]*\)$', '', problem.strip().splitlines()[-1].strip())
+                # An .mp4 stays an .mp4 with MPEG-4 Part 2, which needs no license; Motion JPEG goes in a .mov.
+                mp4 = os.path.splitext(file)[1].lower() in ('.mp4', '.m4v')
+                if 'mpeg4' in codecs and (mp4 or 'mjpa' not in codecs):
+                    codec = 'mpeg4'
+                else:
+                    codec, file = 'mjpa', os.path.splitext(file)[0] + '.mov'
+                    sounds = ['pcm16']
+            else:
+                raise Refused('cannot record %s: %s' % (o.path, problem.strip().splitlines()[-1]))
+            m.par.record.val = False
+            yield
+        while not finished(absTime.seconds - s0):
             yield
         span, frames = time.perf_counter() - t0, absTime.frame - f0
         m.par.record.val = False
@@ -1214,10 +1279,191 @@ def c_record(path, seconds=3, file=None, codec=None):
         m.destroy()
     if not os.path.exists(file):
         raise Refused('recorded, but no file was written: %s' % file)
-    return '%s %dx%d  %s s, %d frames (%s fps), %s, %s MB: %s%s' % (
+    return '%s %dx%d  %s s, %d frames (%s fps), %s%s, %s MB: %s%s' % (
         o.path, o.width, o.height, _num(round(span, 2)), frames, _num(round(frames / _max(span, 1e-6), 1)), codec,
+        ' with the sound of %s (%s)' % (sound.path, sounds[-1]) if sound is not None else '',
         _num(round(os.path.getsize(file) / 1e6, 1)), file,
         '\nnote  recorded as %s, because H.264 failed: %s' % ('MPEG-4' if codec == 'mpeg4' else 'Motion JPEG', fell) if fell else '')
+
+
+_WHEN_LINE = re.compile(r'^(-?\d+(?:\.\d+)?)(?:-(-?\d+(?:\.\d+)?))?$')
+_SCORE_USE = ('a line is "TIME set OP name=value ...", "TIME pulse OP NAME", "T1-T2 ramp OP NAME [FROM] TO", '
+              '"TIME call OP FUNCTION [arguments]", "TIME end", "bpm N" or "keep COMP"')
+
+
+def _score(text):
+    """Read a score. Returns the steps as (seconds, line number, run, until), the length in seconds and the
+    parameters to put back. Everything named in it is looked up here, so that a mistake is found before it starts."""
+    def value(word):
+        try:
+            return json.loads(word)
+        except ValueError:
+            return word
+
+    def par(o, name):
+        # Not _par: that one adds missing sequence blocks, and reading a score must not change anything.
+        p = getattr(o.par, name, None)
+        if p is None:
+            raise _no_par(o, name)
+        return p
+
+    def number(word):
+        try:
+            return float(word)
+        except ValueError:
+            raise Refused('%s is not a number' % word)
+
+    beat, steps, kept, end = 1.0, [], [], None
+    for n, line in enumerate(str(text).splitlines(), 1):
+        try:
+            # A note after the line starts with "# "; a colour such as #FF0000 stays.
+            words = shlex.split(re.split(r'\s#(?=\s|$)', ' ' + line)[0]) if not line.strip().startswith('#') else []
+            if not words:
+                continue
+            if words[0] == 'bpm' and len(words) == 2:
+                if steps:
+                    raise Refused('bpm comes before the first timed line')
+                if not number(words[1]) > 0:
+                    raise Refused('bpm is more than 0')
+                beat = 60.0 / number(words[1])
+                continue
+            if words[0] == 'keep' and len(words) == 2:
+                kept += [p for p in _o(words[1]).customPars if getattr(p, 'style', '') not in ('Pulse', 'Momentary') and not p.readOnly]
+                continue
+            when = _WHEN_LINE.match(words[0])
+            if not when or len(words) < 2:
+                raise Refused(_SCORE_USE)
+            at, until, what, rest = float(when.group(1)) * beat, when.group(2), words[1], words[2:]
+            if (until is not None) != (what == 'ramp'):
+                raise Refused('ramp takes a span (16-24)' if what == 'ramp' else 'only ramp takes a span')
+            if what == 'end' and not rest:
+                if not at > 0:
+                    raise Refused('the end comes after 0')
+                end = at
+                continue
+            if what == 'set' and len(rest) >= 2 and all('=' in w for w in rest[1:]):
+                o = _o(rest[0])
+                values = dict((k, value(v)) for k, v in (w.split('=', 1) for w in rest[1:]))
+                kept += [par(o, k) for k in values]
+                run_it = functools.partial(_set_pars, o, values)
+            elif what == 'pulse' and len(rest) == 2:
+                run_it = par(_o(rest[0]), rest[1]).pulse
+            elif what == 'ramp' and len(rest) in (3, 4):
+                p = par(_o(rest[0]), rest[1])
+                kept.append(p)
+                until = float(until) * beat
+                if not until > at:
+                    raise Refused('the span ends before it starts')
+                run_it = (p, number(rest[2]) if len(rest) == 4 else None, number(rest[-1]))
+            elif what == 'call' and len(rest) >= 2:
+                o = _o(rest[0])
+                fn = getattr(o.module if o.family == 'DAT' else o, rest[1], None)
+                if not callable(fn):
+                    raise Refused('%s has no function %s' % (o.path, rest[1]))
+                # Looked up again when it runs: the DAT may have been edited since.
+                run_it = (lambda o=o, name=rest[1], a=[value(w) for w in rest[2:]]:
+                          getattr(o.module if o.family == 'DAT' else o, name)(*a))
+            else:
+                raise Refused(_SCORE_USE)
+            steps.append((at, n, run_it, until))
+        except (Refused, ValueError) as e:
+            raise Refused('line %d: %s' % (n, e))
+    if not steps:
+        raise Refused('nothing to perform: ' + _SCORE_USE)
+    steps.sort(key=lambda s: s[:2])
+    if end is None:
+        end = _max(0.0, _max((s[3] or s[0]) for s in steps)) + 1.0
+    late = [s for s in steps if s[3] is not None and s[3] > end]
+    if late:
+        raise Refused('line %d: the ramp goes past the end' % late[0][1])
+    return steps, end, kept
+
+
+def c_perform(path=None, text='', file=None, codec=None, audio=None):
+    """Play a score: lines that set, ramp and pulse parameters and call functions, each at its time, and record
+    the TOP named while it plays (without one, only play). Lines before 0 run before the recording starts, lines at
+    or after "end" once it has stopped, also when the score fails. The parameters it names are put back at the end."""
+    o = _need(_o(path), 'TOP') if path else None
+    steps, end, kept = _score(text)
+    if o is None and (file or codec or audio):
+        raise Refused('name the TOP to record')
+    before = {}
+    for p in kept:
+        before.setdefault((p.owner.path, p.name), (p, p.mode, p.val, p.expr, p.bindExpr))
+    todo, after = [s for s in steps if s[0] < end], [s for s in steps if s[0] >= end]
+    ramps, done = [], [0]
+
+    def play(now):
+        turn_all(now)       # first, so that a line at the moment a ramp ends finds it finished
+        while todo and todo[0][0] <= now:
+            at, n, run_it, until = todo.pop(0)
+            done[0] += 1
+            if until is None:
+                attempt(n, run_it)
+            else:
+                p, a, b = run_it
+                ramps.append((at, until, n, p, float(p.eval()) if a is None else a, b))
+                turn_all(now, ramps[-1:])
+        return now >= end
+
+    def turn_all(now, some=None):
+        for r in list(ramps if some is None else some):
+            at, until, n, p, a, b = r
+            x = min((now - at) / (until - at), 1.0)
+
+            def turn():
+                p.mode = ParMode.CONSTANT
+                p.val = a + (b - a) * x * x * (3 - 2 * x)
+            attempt(n, turn)
+            if x >= 1:
+                ramps.remove(r)
+
+    def attempt(n, run_it):
+        try:
+            run_it()
+        except Refused as e:
+            raise Refused('line %d: %s. The score stopped there' % (n, e))
+        except Exception as e:
+            raise Refused('line %d: %s: %s. The score stopped there' % (n, e.__class__.__name__, e))
+
+    lost = []
+    try:
+        if steps[0][0] < 0:
+            s0 = absTime.seconds - steps[0][0]
+            while absTime.seconds < s0:
+                play(min(absTime.seconds - s0, -1e-6))
+                yield
+        if o is not None:
+            said = yield from _record(o, file, codec, audio, play)
+        else:
+            s0 = absTime.seconds
+            while not play(absTime.seconds - s0):
+                yield
+            said = 'played, not recorded'
+    finally:
+        # No yield in here: this also runs when the bridge is reloaded while the score plays.
+        for at, n, run_it, until in after:
+            try:
+                attempt(n, run_it)
+                done[0] += 1
+            except Refused as e:
+                lost.append(str(e))
+        for p, mode, val, expr, bind in before.values():
+            try:
+                if mode == ParMode.EXPRESSION:
+                    p.expr = expr
+                elif mode == ParMode.BIND:
+                    p.bindExpr = bind
+                elif mode == ParMode.CONSTANT:
+                    p.val = val
+                p.mode = mode
+            except Exception as e:
+                lost.append('%s.%s was not put back: %s' % (p.owner.path, p.name, e))
+        if lost and sys.exc_info()[0] is not None:
+            print('\n'.join(lost))      # the reply is the error that stopped the score
+    if lost:
+        raise Refused('%s\nthe score played, but not everything after it worked:\n%s' % (said, '\n'.join(lost)))
+    return '%s\n%d of %d lines over %s s, %d parameters put back' % (said, done[0], len(steps), _num(round(end, 2)), len(before))
 
 
 _BARS = ' .:-=+*#%@'

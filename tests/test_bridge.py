@@ -1418,6 +1418,126 @@ class BridgeTest(unittest.TestCase):
         self.assertIn('no such codec', out['error'])
         self.assertIsNone(self.w.globals['op']('/bridge_record'))
 
+    def score_world(self):
+        """/show with two parameters and a DAT whose functions the score calls."""
+        self.ok('new', '/', 'baseCOMP', 'show')
+        show = self.w.globals['op']('/show')
+        show.addPar('Gain', 0.25, default=0)
+        show.addPar('Speed', 3.0, default=0, expr='1+2')
+        show.addPar('Go', 0, style='Pulse')
+        show.addPar('Other', 5.0, default=0)
+        show.customPars = list(show._pars.values())
+        keys = fake_td.OP('keys', 'textDAT', 'DAT', show)
+        log = []
+
+        def press(n, down=True):
+            log.append((n, down, show.par.Gain.val))
+            show.par.Other.val = n
+
+        def bad():
+            raise ValueError('boom')
+        keys.module = types.SimpleNamespace(press=press, bad=bad, notes='text')
+        return show, log
+
+    def test_perform_plays_a_score_and_puts_the_values_back(self):
+        show, log = self.score_world()
+        out = self.ok('perform', text='bpm 600\nkeep /show\n# a comment\n-1 set /show Gain=0   # before\n0 set /show Speed=1\n'
+                      '0-2 ramp /show Gain 0 2\n2 call /show/keys press 43 true\n2.5 pulse /show Go\n'
+                      '3-4 ramp /show Gain 1\n5 call "/show/keys" press 44 #FF0000\n6 end\n6 call /show/keys press 99 false\n')
+        self.assertIn('played, not recorded', out)
+        self.assertIn('8 of 8 lines over 0.6 s, 3 parameters put back', out)
+        self.assertEqual(log, [(43, True, 2.0), (44, '#FF0000', 1.0), (99, False, 1.0)])
+        self.assertEqual(show.par.Go.pulsed, 1)
+        self.assertEqual((show.par.Gain.val, show.par.Other.val), (0.25, 5.0))
+        self.assertEqual((show.par.Speed.mode, show.par.Speed.expr), (fake_td.ParMode.EXPRESSION, '1+2'))
+
+    def test_perform_records_and_cleans_up(self):
+        show, log = self.score_world()
+        self.ok('new', '/show', 'noiseTOP', 'pic')
+        with tempfile.TemporaryDirectory() as tmp:
+            file = os.path.join(tmp, 'clip.mp4')
+            out = self.ok('perform', '/show/pic', text='0-0.1 ramp /show Gain 0 1\n0.2 end', file=file)
+            self.assertIn(file, out)
+            self.assertTrue(os.path.exists(file))
+            # A line that fails stops the score: the lines after the end still run, and nothing is left behind.
+            out = self.cmd('perform', '/show/pic', file=file,
+                           text='0 set /show Gain=1\n0.05 call /show/keys bad\n0.1 call /show/keys press 1\n1 end\n1 call /show/keys press 9')
+        self.assertIn('line 2: ValueError: boom', out['error'])
+        self.assertEqual([k[0] for k in log], [9])
+        self.assertEqual(show.par.Gain.val, 0.25)
+        self.assertIsNone(self.w.globals['op']('/show/bridge_record'))
+
+    def test_perform_order_at_one_moment(self):
+        show, log = self.score_world()
+        self.ok('perform', text="0-0.1 ramp /show Gain 0 1   # don't mind the quote\n0.1 call /show/keys press 1\n0.1 set /show Gain=7\n"
+                '0.15 call /show/keys press 2\n0.2 end')
+        self.assertEqual([k[2] for k in log], [1.0, 7])         # the ramp is finished first and does not undo the set
+        # What a line at 0 sets is there when the recording starts.
+        self.ok('new', '/show', 'noiseTOP', 'pic')
+        seen, real = [], self.ns['_record']
+
+        def watch(o, file, codec, audio, finished):
+            finished(0.0)
+            seen.append(show.par.Gain.val)
+            return 'seen'
+            yield
+        self.ns['_record'] = watch
+        try:
+            self.ok('perform', '/show/pic', text='-0.01 set /show Speed=2\n0 set /show Gain=9\n1 end')
+        finally:
+            self.ns['_record'] = real
+        self.assertEqual(seen, [9])
+
+    def test_perform_says_when_the_lines_after_the_end_fail(self):
+        show, log = self.score_world()
+        out = self.cmd('perform', text='0 set /show Gain=1\n0.1 end\n0.1 call /show/keys bad\n0.1 call /show/keys press 3')
+        self.assertFalse(out['ok'])
+        self.assertIn('line 3: ValueError: boom', out['error'])
+        self.assertEqual([k[0] for k in log], [3])
+        self.assertEqual(show.par.Gain.val, 0.25)
+
+    def test_perform_finds_mistakes_before_it_starts(self):
+        show, log = self.score_world()
+        for line, said in (('1 set /show Gian=1', 'line 2: no such par: Gian'), ('0-1 set /show Gain=1', 'only ramp takes a span'),
+                           ('5 ramp /show Gain 1', 'ramp takes a span'), ('5-4 ramp /show Gain 1', 'ends before it starts'),
+                           ('1 call /show/keys notes', 'has no function notes'), ('1 set /nope Gain=1', 'no such OP'),
+                           ('1-2 ramp /show Gain x', 'x is not a number'), ('hello', 'a line is "TIME set'),
+                           ('bpm 0', 'bpm comes before'), ('1 pulse /show "Go', 'line 2'),
+                           ('1-9 ramp /show Gain 1\n3 end', 'line 2: the ramp goes past the end')):
+            self.assertIn(said, self.cmd('perform', text='0 call /show/keys press 1\n' + line)['error'])
+        self.assertIn('nothing to perform', self.cmd('perform', text='\n# only a comment\n')['error'])
+        self.assertIn('name the TOP', self.cmd('perform', text='0 set /show Gain=1', file='x.mp4')['error'])
+        self.assertEqual(log, [])
+
+    def test_record_takes_the_sound_of_a_chop(self):
+        self.ok('new', '/', 'noiseTOP', 'pic')
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.ok('record', '/pic', seconds=0.05, file=os.path.join(tmp, 'a.mp4'), audio='/project1/script1')
+            self.assertIn('with the sound of /project1/script1 (aac)', out)
+            out = self.ok('record', '/pic', seconds=0.05, file=os.path.join(tmp, 'a.mov'), codec='mjpa', audio='/project1/script1')
+            self.assertIn('(pcm16)', out)
+        self.assertIn('not a CHOP', self.cmd('record', '/pic', seconds=0.05, audio='/project1/noise1')['error'])
+
+    def test_nan_reads_points(self):
+        p = self.w.globals['op']('/project1')
+        nan = float('nan')
+        pop = fake_td.OP('pts', 'gridPOP', 'POP', p)
+        data = {'P': [(0.0, 1.0, 2.0)] * 70000, 'Heat': [0.5] * 70000}
+        data['Heat'][65000] = nan
+        pop.pointAttributes = [types.SimpleNamespace(name=k) for k in data]
+        pop.numPoints = lambda: 70000
+        asked = []
+        pop.points = lambda name, startIndex=0, count=-1: (asked.append(count), data[name][startIndex:startIndex + count])[1]
+        self.assertIn('/project1/pts gridPOP  points are not finite (NaN or infinite): Heat (1 values)', self.ok('nan', '/project1/pts'))
+        self.assertLessEqual(max(asked), 30000)
+        sop = fake_td.OP('shape', 'scriptSOP', 'SOP', p)
+        sop.pointAttribs = [types.SimpleNamespace(name='N', size=3)]
+        sop.points = [types.SimpleNamespace(x=0.0, y=0.0, z=0.0, N=(0.0, 1.0, 0.0)) for _ in range(6000)]
+        sop.numPoints = 6000
+        self.assertIn('the points of 1 SOPs and POPs', self.ok('nan', '/project1/shape'))
+        sop.points[5500].N = (0.0, nan, nan)
+        self.assertIn('N (2 values)', self.ok('nan', '/project1/shape'))
+
     def test_sweep_removes_what_gone_processes_left(self):
         with tempfile.TemporaryDirectory() as base:
             for name in ('111', '222', '333', 'img'):
@@ -2053,6 +2173,12 @@ class ClientTest(unittest.TestCase):
             self.assertFalse(td._same_file('D:\\them\\touchdesigner_bridge.py', 'x'))
         finally:
             td.IS_WSL, td.to_td = old, to_td
+
+    def test_score_length_sets_the_client_wait(self):
+        self.assertAlmostEqual(td.score_seconds('bpm 120\n-4 set /a b=1\n# 900 no\n8-16 ramp /a b 1\n'), 15.0)
+        self.assertAlmostEqual(td.score_seconds('10 end'), 15.0)
+        self.assertAlmostEqual(td.score_seconds('bpm 6e1\n1 end'), 6.0)
+        self.assertAlmostEqual(td.score_seconds('bpm x\nnothing'), 5.0)
 
     def test_parse(self):
         self.assertEqual(td.parse(['/a', '--depth', '2', '--all', '--type', '*TOP']),

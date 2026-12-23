@@ -245,6 +245,8 @@ class OP:
             o.addPar('videocodec', 'mjpa', style='Menu', menuNames=list(MOVIE_CODECS))
             o.addPar('file', 'TDMovieOut.0.mov', style='File', expr="'TDMovieOut' + me.fileSuffix")
             o.addPar('record', 0, style='Toggle')
+            o.addPar('audiochop', '', style='CHOP')
+            o.addPar('audiocodec', 'mp3', style='Menu')
             rec, movie = o.par.record, o
 
             class Recording(Par):

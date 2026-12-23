@@ -73,7 +73,7 @@ Choosing the TD:
 ```bash
 python3 td.py info                           # build, license and what it limits, measured fps, skipped frames
 python3 td.py err                            # errors and warnings; identical messages are grouped with a count
-python3 td.py nan /project1                  # NaN and infinite values in channels, parameters and float TOPs, and where they start
+python3 td.py nan /project1                  # NaN and infinite values in channels, parameters, float TOPs and points, and where they start
 python3 td.py fps                            # frame rate, total GPU and CPU time, and the heaviest OPs, in three lines
 python3 td.py cook /project1 --n 20          # heaviest cook times first, and totals per COMP
 python3 td.py mem /project1                  # largest memory use first
@@ -105,7 +105,8 @@ python3 td.py measure /project1/out1 --above 0.5,0.9               # mean, min a
 python3 td.py sheet /project1/out1 --every 2 --count 8             # eight moments, two seconds apart, on one numbered sheet
 python3 td.py motion /project1/out1          # a contact sheet of consecutive frames, and how fast and where things move
 python3 td.py trace /project1/cam ty rz frames=300                 # parameters over time: range, speed, jolts, reversals
-python3 td.py record /project1/out1 --seconds 3 --file clip.mp4    # a few seconds as a movie, to watch the pace
+python3 td.py record /project1/out1 --seconds 3 --file clip.mp4    # a few seconds as a movie, to watch the pace; --audio CHOP adds its sound
+python3 td.py perform /project1/out1 --f score.txt --file clip.mp4  # plays a score of timed changes while it records, then puts the values back
 python3 td.py shot /project1                 # a picture of the TD window, with /project1 framed in the network editor
 python3 td.py panel /project1/controls       # a panel COMP as TD draws it, in a viewer window of its own size
 python3 td.py click /project1/controls/go    # press and release the mouse on a panel; its callbacks run
@@ -163,12 +164,34 @@ python3 td.py top /project1/out1 --when 'absTime.seconds % 38 > 9'
 python3 td.py wait --when 'op("/project1/timer1")["done"].eval() == 1'   # holds a shell script until then
 ```
 
+## Playing a score
+
+`perform` changes a project on time, by a list, while it records. The same score played before and after an edit gives two movies to compare.
+
+```
+bpm 126
+keep /project1                          # put back all its custom parameters at the end, not only those named below
+-4     set /project1 Speed=0.2          # before 0: preparation, not recorded
+8      call /project1/keys press 43 true
+16-24  ramp /project1 Fold 0.3 1.2      # without 0.3, from the value it has
+32     pulse /project1 Reset
+64     end
+64     call /project1/keys reset        # after the end: once the recording has stopped
+```
+
+- Times are beats after a `bpm` line, seconds without one. Without `end`, it ends a second after the last line.
+- `call` runs a function of a DAT's module, or of a COMP that has it as a promoted extension. Its arguments are read as JSON where they can be (`43`, `true`), as text otherwise.
+- Everything the score names is looked up before it starts. A mistake is answered with its line number, and nothing is recorded.
+- The parameters the score names are put back at the end, also when a line fails. What a called function changed elsewhere is not: undo that in a line after `end`, which runs in both cases.
+- Without a TOP, `td.py perform --f score.txt` plays it and records nothing.
+
 ## Where pictures are saved
 
-- `top`, `motion`, `compare`, `sheet`, `panel` and `record` save to the path given with `--file`. Without it, they save under `touchdesigner-bridge/<pid>/img` in the temp folder and return the path.
+- `top`, `motion`, `compare`, `sheet`, `panel`, `record` and `perform` save to the path given with `--file`. Without it, they save under `touchdesigner-bridge/<pid>/img` in the temp folder and return the path.
 - That folder stays after TD closes. Once its TD has been gone for ten minutes, it is removed the next time any TD loads the bridge. Save what you want to keep with `--file`.
 - `shot` and `panel` on macOS need Screen Recording permission for the terminal. On Windows TD takes the picture itself, so they also work over SSH and from WSL.
 - Where H.264 is not available, as under a Non-Commercial license, `record` writes MPEG-4 into a file named .mp4 and Motion JPEG into a .mov, and says why.
+- With `--audio`, an .mp4 gets AAC, or MP3 where the build cannot write AAC, and a .mov uncompressed sound. In a test on macOS the sound of a .mov was within 1 ms of the picture, also with dropped frames, and that of an .mp4 with MP3 about 25 ms late.
 
 ## Reading cook
 

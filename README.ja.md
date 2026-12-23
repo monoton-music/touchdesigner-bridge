@@ -73,7 +73,7 @@ exec(open(r'C:\path\to\touchdesigner-bridge\touchdesigner_bridge.py', encoding='
 ```bash
 python3 td.py info                           # ビルド、ライセンスとその制限、実測の fps、スキップされたフレーム数を表示します
 python3 td.py err                            # エラーと警告を表示します。同じ内容は 1 行にまとめて件数を表示します
-python3 td.py nan /project1                  # チャンネル、パラメータ、float 形式の TOP にある NaN と無限大を探し、発生元の OP を表示します
+python3 td.py nan /project1                  # チャンネル、パラメータ、float 形式の TOP、点にある NaN と無限大を探し、発生元の OP を表示します
 python3 td.py fps                            # fps、GPU と CPU の合計時間、負荷の大きい OP を 3 行で表示します
 python3 td.py cook /project1 --n 20          # OP を cook 時間の長い順に表示し、COMP ごとの合計も表示します
 python3 td.py mem /project1                  # OP をメモリ使用量の多い順に表示します
@@ -105,7 +105,8 @@ python3 td.py measure /project1/out1 --above 0.5,0.9               # cook し直
 python3 td.py sheet /project1/out1 --every 2 --count 8             # 2 秒おきの 8 コマを、番号付きの 1 枚の画像にまとめます
 python3 td.py motion /project1/out1          # 連続フレームの一覧画像を保存し、動きの速度と位置を表示します
 python3 td.py trace /project1/cam ty rz frames=300                 # パラメータの時間変化（範囲、速度、急変、反転）を表示します
-python3 td.py record /project1/out1 --seconds 3 --file clip.mp4    # 指定した秒数を動画に書き出します。再生して動きのテンポを確認するのに使います
+python3 td.py record /project1/out1 --seconds 3 --file clip.mp4    # 指定した秒数を動画に書き出します。再生して動きのテンポを確認するのに使います。--audio CHOP で音も入れます
+python3 td.py perform /project1/out1 --f score.txt --file clip.mp4  # 時刻つきの台本どおりに値を変えながら録画し、終わると値を元に戻します
 python3 td.py shot /project1                 # /project1 をネットワークエディタに表示して、TD のウィンドウを画像に保存します
 python3 td.py panel /project1/controls       # パネル COMP を、そのサイズのビューアーの窓に表示して、TD の描画どおりに画像に保存します
 python3 td.py click /project1/controls/go    # パネルにマウスの押下と解放を送ります。パネルのコールバックが実行されます
@@ -163,12 +164,34 @@ python3 td.py top /project1/out1 --when 'absTime.seconds % 38 > 9'
 python3 td.py wait --when 'op("/project1/timer1")["done"].eval() == 1'   # 式が真になるまでシェルスクリプトを待機させます
 ```
 
+## 台本どおりの操作と録画
+
+`perform` は、台本に書いた時刻にプロジェクトの値を変えながら録画します。変更の前後で同じ台本を実行すると、同じ操作の動画を 2 本比べられます。
+
+```
+bpm 126
+keep /project1                          # 下で指定していないカスタムパラメータも、最後に元へ戻します
+-4     set /project1 Speed=0.2          # 0 より前は準備です。録画しません
+8      call /project1/keys press 43 true
+16-24  ramp /project1 Fold 0.3 1.2      # 0.3 を省くと、その時点の値から動かします
+32     pulse /project1 Reset
+64     end
+64     call /project1/keys reset        # end 以降は、録画を止めた後に実行します
+```
+
+- 時刻の単位は、`bpm` の行があれば拍、なければ秒です。`end` を省くと、最後の行の 1 秒後に終わります。
+- `call` は、DAT のモジュールの関数か、COMP に昇格したエクステンションの関数を呼びます。引数は JSON として読めれば JSON（`43`、`true`）、読めなければ文字列として渡します。
+- 台本に書いた OP、パラメータ、関数は、開始前に全て確認します。誤りがあれば行番号を表示し、録画は始めません。
+- 台本で指定したパラメータは、途中の行で失敗した場合も含めて、最後に元へ戻します。呼び出した関数がほかに変更したものは戻りません。`end` 以降の行はどちらの場合も実行されるので、そこで元に戻してください。
+- TOP を省いて `td.py perform --f score.txt` とすると、録画せずに実行だけします。
+
 ## 画像の保存先
 
-- `top`、`motion`、`compare`、`sheet`、`panel`、`record` は、`--file` で指定したパスに保存します。省略した場合は一時フォルダ内の `touchdesigner-bridge/<pid>/img` に保存し、そのパスを返します。
+- `top`、`motion`、`compare`、`sheet`、`panel`、`record`、`perform` は、`--file` で指定したパスに保存します。省略した場合は一時フォルダ内の `touchdesigner-bridge/<pid>/img` に保存し、そのパスを返します。
 - このフォルダは TD を終了しても残ります。終了してから 10 分以上経ったフォルダは、次にいずれかの TD がブリッジを読み込んだときに削除されます。残したい画像は `--file` で保存先を指定してください。
 - macOS で `shot` と `panel` を使用するには、ターミナルに画面収録の権限が必要です。Windows では TD が自身のウィンドウをキャプチャするので、SSH や WSL からも実行できます。
 - `record` は、Non-Commercial ライセンスなど H.264 を使えない環境では、ファイル名が .mp4 なら MPEG-4、.mov なら Motion JPEG で書き出し、その理由を出力します。
+- `--audio` を指定すると、.mp4 には AAC（AAC を書き出せないビルドでは MP3）、.mov には非圧縮の音声が入ります。macOS での測定では、.mov の音と画像のずれはコマ落ちがあっても 1 ms 以内で、MP3 を入れた .mp4 では音が約 25 ms 遅れました。
 
 ## cook 時間の見方
 

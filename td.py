@@ -28,6 +28,12 @@ Inspect
   td.py sheet TOP 'EXPR' 'EXPR' ...    Several moments on one numbered sheet: each shot in the first frame its expression is true, in order
                                        --every S --count N takes N shots S seconds apart; --cols 4 --max 480 --crop --file
   td.py record PATH [--seconds 3] [--file F] [--codec h264]   Record a TOP to a movie file, to watch the motion as it plays
+                                       --audio CHOP puts the sound of a CHOP in the movie
+  td.py perform TOP --f SCORE [--file F] [--audio CHOP] [--codec C]   Play a score of timed changes while recording the TOP, then put the
+                                       parameters back. Without a TOP, only play it. One per line, times in seconds, or beats after "bpm N":
+                                       "8 set /a Speed=0.5", "16-24 ramp /a Fold 0.3 1.2", "32 pulse /a Reset", "8 call /a/keys press 43 true",
+                                       "keep /a" (put back all its custom parameters too), "136 end". Lines before 0 run before the
+                                       recording, lines at or after the end once it has stopped
   td.py trace PATH PAR ... [frames=120]    Follow parameters over time: range, speed, jolts, reversals per second, and their shape
   td.py cook [PATH] [--n 20] [--frames 60] [--type '*TOP'] [--sort gpu]   Heaviest cook times first
   td.py fps [PATH] [--n 3]             Frame rate, total GPU and CPU time per frame, and the heaviest OPs of each, in three lines
@@ -39,7 +45,7 @@ Inspect
   td.py par PATH [PATTERN] [--all]     Parameter values (non-default only)
   td.py parinfo PATH [PATTERN]         Parameter definitions (label, type, menu values, range)
   td.py err [PATH]                     Errors and warnings, and CHOP channels that hold NaN or Infinity
-  td.py nan [PATH] [--all]             Values that are not finite and the OPs they start at: CHOP channels, driven parameters, float TOPs.
+  td.py nan [PATH] [--all]             Values that are not finite and the OPs they start at: CHOP channels, driven parameters, float TOPs, points.
                                        Reads what is cooking under a COMP (--all: every OP), or one OP and all it is made from
   td.py text PATH [--grep STR] [--start N]   DAT contents
   td.py chop PATH [PATTERN]            Current CHOP values
@@ -89,7 +95,7 @@ Change (each one is a single undo step)
 The last name in PATH may use * ? (par, set, flag, rm). Example: td.py par '/project1/noise*' seed
 With several TDs open, choose one with --to (part of the .toe name, or the pid) or the TOUCHDESIGNER_BRIDGE_TO environment variable.
 Every command takes --limit N for the number of lines and --timeout S for the wait.
-top, motion, compare and record save under the temp folder unless --file names a path. What a TD leaves there is
+top, motion, compare, record and perform save under the temp folder unless --file names a path. What a TD leaves there is
 removed the next time a TD loads the bridge, once that TD has been gone for ten minutes.
 Every command except py takes --when 'EXPR' [--wait 60]: it runs in the first frame in which the Python expression is true,
   and is refused if that does not happen within --wait seconds. The expression sees the same names as py (op, absTime, ...).
@@ -906,6 +912,21 @@ def undo_msys(argv, root):
     return out
 
 
+def score_seconds(text):
+    """About how long a score of td.py perform plays, for the time to wait for its answer. TD reads it properly."""
+    beat, times = 1.0, [0.0]
+    for words in (line.split() for line in text.splitlines()):
+        try:
+            if words and words[0] == 'bpm':
+                beat = 60.0 / float(words[1])
+            elif words:
+                m = re.match(r'^(-?\d+(?:\.\d+)?)(?:-(-?\d+(?:\.\d+)?))?$', words[0])
+                times += [float(t) for t in m.groups() if t] if m else []
+        except (ValueError, IndexError, ZeroDivisionError):
+            pass                # TD says what is wrong with the line
+    return (max(times) - min(times)) * beat + 5
+
+
 def _max_shots(args):
     return max(len(args) - 1, 1)
 
@@ -1059,13 +1080,21 @@ def main():
             # The running TD knows its project folder, which gives the path from there to this bridge.
             folder = from_td(dict(instances(base)).get(d, {}).get('folder') or '')
             args = [loader_text(bridge_relative(folder, bool(kw.pop('relative', False))) if folder else None)]
-        if cmd in ('compare', 'record', 'sheet', 'panel') and isinstance(kw.get('file'), str):
+        if cmd in ('compare', 'record', 'perform', 'sheet', 'panel') and isinstance(kw.get('file'), str):
             kw['file'] = to_td(kw['file'])       # TD writes the file, so give it a path it can see
         if cmd == 'record':
             try:
                 timeout += float(kw.get('seconds', 3))
             except (TypeError, ValueError):
                 pass
+        if cmd == 'perform':
+            if 'f' in kw:
+                with open(kw.pop('f'), encoding='utf-8') as fp:
+                    kw['text'] = fp.read()
+            elif args and args[-1] == '-':
+                kw['text'] = sys.stdin.read()
+                args = args[:-1]
+            timeout += score_seconds(kw.get('text', ''))
         if cmd == 'sheet':
             # Each shot may wait for its moment.
             try:
