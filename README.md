@@ -180,7 +180,7 @@ keep /project1                          # put back all its custom parameters at 
 ```
 
 - Times are beats after a `bpm` line, seconds without one. Without `end`, it ends a second after the last line.
-- `call` runs a function of a DAT's module, or of a COMP that has it as a promoted extension. Its arguments are read as JSON where they can be (`43`, `true`), as text otherwise.
+- `call` runs a function of a DAT's module, or of a COMP that has it as a promoted extension. Its arguments are read as JSON where they can be (`43`, `true`), as text otherwise. Write `"43"` in double quotes to pass text.
 - Everything the score names is looked up before it starts. A mistake is answered with its line number, and nothing is recorded.
 - The parameters the score names are put back at the end, also when a line fails. What a called function changed elsewhere is not: undo that in a line after `end`, which runs in both cases.
 - Without a TOP, `td.py perform --f score.txt` plays it and records nothing.

@@ -1509,6 +1509,42 @@ class BridgeTest(unittest.TestCase):
         self.assertIn('name the TOP', self.cmd('perform', text='0 set /show Gain=1', file='x.mp4')['error'])
         self.assertEqual(log, [])
 
+    def test_perform_checks_the_sound_before_it_starts(self):
+        show, log = self.score_world()
+        self.ok('new', '/show', 'noiseTOP', 'pic')
+        for audio, said in (('/missing', 'no such OP'), ('/show/pic', 'not a CHOP')):
+            out = self.cmd('perform', '/show/pic', audio=audio,
+                           text='-1 call /show/keys press 1\n1 end\n1 call /show/keys press 2')
+            self.assertIn(said, out['error'])
+        self.assertEqual(log, [])
+
+    def test_perform_puts_back_what_was_not_in_use(self):
+        show, log = self.score_world()
+        self.ok('perform', text='0 set /show Gain==2+2 Speed=9\n0.1 end')
+        self.assertEqual((show.par.Gain.mode, show.par.Gain.val, show.par.Gain.expr), (fake_td.ParMode.CONSTANT, 0.25, ''))
+        self.assertEqual((show.par.Speed.mode, show.par.Speed.val, show.par.Speed.expr), (fake_td.ParMode.EXPRESSION, 3.0, '1+2'))
+
+    def test_perform_reads_arguments_as_written(self):
+        show, log = self.score_world()
+        got = []
+        self.w.globals['op']('/show/keys').module.take = lambda *a: got.append(a)
+        self.ok('perform', text='0 call /show/keys take "hello # world" # note\n0 call /show/keys take "a\u2028b"\n0 call /show/keys take {"k": 1} "true" true [1, "a b"]\n'
+                "0 call /show/keys take 'two words' '{\"k\": 2}' plain #FF0000 \"\" [x\n0 set /show Gain='=1 + 1'\n0.1 end")
+        self.assertEqual(got, [('hello # world',), ('a\u2028b',), ({'k': 1}, 'true', True, [1, 'a b']),
+                               ('two words', {'k': 2}, 'plain', '#FF0000', '', '[x')])
+
+    def test_perform_prepares_a_frame_ahead(self):
+        show, log = self.score_world()
+        frames, clock = [], self.ns['absTime']
+        self.w.globals['op']('/show/keys').module.when = lambda n: frames.append((n, clock.frame))
+        for t in ('-0.01', '-0.001', '-0.3'):
+            del frames[:]
+            self.ok('perform', text='%s call /show/keys when 1\n0 call /show/keys when 2\n0.1 end' % t)
+            self.assertEqual([n for n, _ in frames], [1, 2])
+            self.assertGreater(frames[1][1], frames[0][1], t)
+        self.ok('perform', text='-0.01--0.005 ramp /show Gain 0 1\n0 call /show/keys press 1\n0.1 end')
+        self.assertEqual(log[-1][2], 1.0)
+
     def test_record_takes_the_sound_of_a_chop(self):
         self.ok('new', '/', 'noiseTOP', 'pic')
         with tempfile.TemporaryDirectory() as tmp:
@@ -1536,6 +1572,12 @@ class BridgeTest(unittest.TestCase):
         sop.numPoints = 6000
         self.assertIn('the points of 1 SOPs and POPs', self.ok('nan', '/project1/shape'))
         sop.points[5500].N = (0.0, nan, nan)
+        self.assertIn('N (2 values)', self.ok('nan', '/project1/shape'))
+
+        class Points(list):
+            def __iter__(self):
+                raise AssertionError('walked from the first point')
+        sop.points = Points(sop.points)
         self.assertIn('N (2 values)', self.ok('nan', '/project1/shape'))
 
     def test_sweep_removes_what_gone_processes_left(self):

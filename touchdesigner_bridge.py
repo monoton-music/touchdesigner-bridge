@@ -21,7 +21,6 @@ import hashlib
 import html
 import inspect
 import io
-import itertools
 import json
 import linecache
 import math
@@ -449,7 +448,8 @@ def _bad_points(o):
         names, i, found = [(a.name, int(a.size)) for a in o.pointAttribs], 0, {}
         count = o.numPoints             # taken once: a SOP that grows would never be read to its end
         while i < count:
-            for pt in itertools.islice(o.points, i, i + 5000):
+            pts = o.points              # by number: a slice of it walks from the first point every time
+            for pt in (pts[k] for k in range(i, min(i + 5000, count, len(pts)))):
                 for name, vals in [('P', (pt.x, pt.y, pt.z))] + [
                         (a, [getattr(pt, a)[k] for k in range(size)]) for a, size in names]:
                     for v in vals:
@@ -1291,6 +1291,37 @@ _SCORE_USE = ('a line is "TIME set OP name=value ...", "TIME pulse OP NAME", "T1
               '"TIME call OP FUNCTION [arguments]", "TIME end", "bpm N" or "keep COMP"')
 
 
+_WORD = re.compile(r'''(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"'\\])+''')
+
+
+def _score_words(line):
+    """The words of a line of a score, quotes and all, up to a comment ("# ", so a colour such as #FF0000 stays).
+    A word that starts as a JSON object, list or string is taken whole, spaces included."""
+    line, i, words = line.strip(), 0, []
+    if line.startswith('#'):
+        return words
+    while i < len(line):
+        if line[i].isspace():
+            i += 1
+            continue
+        if re.match(r'#(\s|$)', line[i:]):
+            break
+        stop = 0
+        if line[i] in '{["':
+            try:
+                stop = json.JSONDecoder().raw_decode(line, i)[1]
+            except ValueError:
+                pass
+        if not stop or line[stop:stop + 1].strip():
+            m = _WORD.match(line, i)
+            stop = m.end() if m else 0
+            if not m or line[stop:stop + 1].strip():
+                raise Refused('No closing quotation')
+        words.append(line[i:stop])
+        i = stop
+    return words
+
+
 def _score(text):
     """Read a score. Returns the steps as (seconds, line number, run, until), the length in seconds and the
     parameters to put back. Everything named in it is looked up here, so that a mistake is found before it starts."""
@@ -1299,6 +1330,13 @@ def _score(text):
             return json.loads(word)
         except ValueError:
             return word
+
+    def argument(raw, word):
+        # As it is written first: "true" in quotes is text, and the quotes in {"k": 1} belong to it.
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return value(word)
 
     def par(o, name):
         # Not _par: that one adds missing sequence blocks, and reading a score must not change anything.
@@ -1314,10 +1352,10 @@ def _score(text):
             raise Refused('%s is not a number' % word)
 
     beat, steps, kept, end = 1.0, [], [], None
-    for n, line in enumerate(str(text).splitlines(), 1):
+    for n, line in enumerate(re.split(r'\r\n|\r|\n', str(text)), 1):
         try:
-            # A note after the line starts with "# "; a colour such as #FF0000 stays.
-            words = shlex.split(re.split(r'\s#(?=\s|$)', ' ' + line)[0]) if not line.strip().startswith('#') else []
+            raw = _score_words(line)
+            words = [' '.join(shlex.split(w)) for w in raw]
             if not words:
                 continue
             if words[0] == 'bpm' and len(words) == 2:
@@ -1361,7 +1399,7 @@ def _score(text):
                 if not callable(fn):
                     raise Refused('%s has no function %s' % (o.path, rest[1]))
                 # Looked up again when it runs: the DAT may have been edited since.
-                run_it = (lambda o=o, name=rest[1], a=[value(w) for w in rest[2:]]:
+                run_it = (lambda o=o, name=rest[1], a=[argument(*w) for w in zip(raw[4:], words[4:])]:
                           getattr(o.module if o.family == 'DAT' else o, name)(*a))
             else:
                 raise Refused(_SCORE_USE)
@@ -1387,6 +1425,8 @@ def c_perform(path=None, text='', file=None, codec=None, audio=None):
     steps, end, kept = _score(text)
     if o is None and (file or codec or audio):
         raise Refused('name the TOP to record')
+    if audio:
+        _need(_o(audio), 'CHOP')        # before anything of the score runs
     before = {}
     for p in kept:
         before.setdefault((p.owner.path, p.name), (p, p.mode, p.val, p.expr, p.bindExpr))
@@ -1431,7 +1471,11 @@ def c_perform(path=None, text='', file=None, codec=None, audio=None):
         if steps[0][0] < 0:
             s0 = absTime.seconds - steps[0][0]
             while absTime.seconds < s0:
-                play(min(absTime.seconds - s0, -1e-6))
+                play(min(absTime.seconds - s0 + 1e-6, -1e-9))       # the sum may land a hair before the line's time
+                yield
+            # What was to happen between the last frame and 0.
+            if (todo and todo[0][0] < 0) or any(r[1] < 0 for r in ramps):
+                play(-1e-9)
                 yield
         if o is not None:
             said = yield from _record(o, file, codec, audio, play)
@@ -1450,12 +1494,18 @@ def c_perform(path=None, text='', file=None, codec=None, audio=None):
                 lost.append(str(e))
         for p, mode, val, expr, bind in before.values():
             try:
-                if mode == ParMode.EXPRESSION:
-                    p.expr = expr
-                elif mode == ParMode.BIND:
-                    p.bindExpr = bind
-                elif mode == ParMode.CONSTANT:
+                was = (mode, val, expr or '', bind or '')
+                if (p.mode, p.val, p.expr or '', p.bindExpr or '') == was:
+                    continue
+                # Constant first: a value given to a bound parameter goes to the one it is bound to. The value and
+                # expression that are not in use now are put back too, and the mode last, because each changes it.
+                p.mode = ParMode.CONSTANT
+                if p.val != val:
                     p.val = val
+                if (p.expr or '') != was[2]:
+                    p.expr = was[2]
+                if (p.bindExpr or '') != was[3]:
+                    p.bindExpr = was[3]
                 p.mode = mode
             except Exception as e:
                 lost.append('%s.%s was not put back: %s' % (p.owner.path, p.name, e))
