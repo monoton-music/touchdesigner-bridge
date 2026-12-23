@@ -22,6 +22,8 @@ import html
 import inspect
 import io
 import json
+import linecache
+import math
 import os
 import re
 import sys
@@ -350,7 +352,130 @@ def c_err(path='/', limit=40):
         if getattr(g, 'OPType', '') == 'glslTOP' and len([i for i in g.inputs if i is not None]) > 3:
             lines.append('W %s has %d inputs, but a GLSL TOP reads only three: use a GLSL Multi TOP  @ %s'
                          % (g.name, len([i for i in g.inputs if i is not None]), g.path))
+    # Nor does TD report a channel that holds Infinity or NaN, and one of them reaching a shader that keeps its own
+    # state (particles, feedback) ruins it for good. Only CHOPs that are cooking anyway are read.
+    for c in [o] + list(o.findChildren() if hasattr(o, 'findChildren') else []):
+        if getattr(c, 'family', '') == 'CHOP' and c.cookAbsFrame >= absTime.frame - 2:
+            bad = _bad_channels(c)
+            if bad:
+                lines.append('W %s: %s. td.py nan finds where such values start  @ %s' % (c.name, bad, c.path))
     return '\n'.join(_clip(lines, limit)) or 'no errors, no warnings'
+
+
+def _bad_channels(c, most=4):
+    """The channels of a CHOP that hold a value that is not finite, as text, or ''."""
+    try:
+        bad = [k.name for k in c.chans() if not all(math.isfinite(v) for v in k.vals)]
+    except Exception:
+        return ''
+    return 'channels are not finite (NaN or infinite): %s%s' % (
+        ' '.join(bad[:most]), ' ... %d in all' % len(bad) if len(bad) > most else '') if bad else ''
+
+
+def _bad_pars(o, most=4):
+    """The driven parameters of an OP whose value is not finite: as text with their expressions (or ''), and the
+    OPs those values come from. A constant is what someone typed, so it is not looked at."""
+    bad, refs = [], []
+    try:
+        pars = o.pars()
+    except Exception:
+        return '', refs
+    for p in pars:
+        try:
+            if p.mode == ParMode.CONSTANT:
+                continue
+            v = p.eval()
+        except Exception:
+            continue        # an expression that raises is what err reports
+        if not isinstance(v, float) or math.isfinite(v):
+            continue
+        expr = str(getattr(p, 'expr', '') or '') if p.mode == ParMode.EXPRESSION else ''
+        bad.append(p.name + (' = ' + expr[:80] if expr else ''))
+        for name in re.findall(r"""\bop\(\s*['"]([^'"]+)['"]""", expr):
+            refs.append(op(name) if name.startswith('/') else getattr(_up(o), 'op', op)(name))
+        if not expr:
+            refs.append(getattr(p, 'exportOP', None) or getattr(getattr(p, 'bindMaster', None), 'owner', None))
+    refs = [r for r in refs if hasattr(r, 'path') and r.path != o.path]
+    return ('parameters are not finite: %s%s' % (', '.join(bad[:most]), ' ...' if len(bad) > most else '') if bad else ''), refs
+
+
+def _bad_pixels(o):
+    """How much of a TOP is not finite, as text, or ''. Only a float format can hold such a value."""
+    import numpy
+    a = o.numpyArray()
+    if a is None:
+        raise ValueError('no pixels')
+    if a.dtype.kind != 'f':
+        return ''
+    ok = numpy.isfinite(a)
+    if ok.all():
+        return ''
+    n = int((~ok.all(axis=2)).sum())
+    return '%d of %d pixels are not finite (NaN or infinite)' % (n, a.shape[0] * a.shape[1])
+
+
+def c_nan(path='/', all=False, limit=30):
+    """Values that are not finite (NaN or infinite) and where they start: CHOP channels, parameters driven by an
+    expression, a bind or an export, and TOPs in a float format. Of the OPs under a COMP, those that cook now are read
+    (--all: every one); of a single OP, it and all it is made from. One TOP is read back per frame."""
+    o = _o(path)
+    if o.isCOMP:
+        ops, whole = [o] + list(o.findChildren()), False
+    else:
+        ops, whole = [o], True
+    now = absTime.frame
+    queue = [k for k in ops if all or whole or k.family not in ('TOP', 'CHOP') or k.cookAbsFrame >= now - 2]
+    idle = len(ops) - len(queue)
+    seen, bad, unread, count = set(k.path for k in queue), {}, [], {'TOP': 0, 'CHOP': 0}
+    t0 = time.perf_counter()
+    while queue:
+        k = queue.pop(0)
+        try:
+            text, refs = _bad_pars(k)
+            said = [text]
+            if k.family == 'CHOP':
+                count['CHOP'] += 1
+                said.append(_bad_channels(k))
+            elif k.family == 'TOP' and 'float' in str(getattr(k, 'pixelFormat', 'float')).lower():
+                count['TOP'] += 1
+                said.append(_bad_pixels(k))
+                yield
+                t0 = time.perf_counter()
+            said = [t for t in said if t]
+        except Exception as e:
+            unread.append('%s (%s)' % (k.path, e.__class__.__name__))
+            continue
+        if said:
+            bad[k.path] = (k, '; '.join(said), refs)
+        if said or whole:
+            # What feeds a broken OP is read too, even when it is not cooking: it may be where the value starts.
+            for i in _sources(k) + refs:
+                if i.path not in seen:
+                    seen.add(i.path)
+                    queue.append(i)
+        if time.perf_counter() - t0 > 0.004:    # leave the frame to the project
+            yield
+            t0 = time.perf_counter()
+    lines = []
+    read = 'read %d float TOPs, %d CHOPs and the driven parameters of %d OPs' % (count['TOP'], count['CHOP'], len(seen))
+    if idle:
+        read += '; %d that are not cooking were left out (--all reads them)' % idle
+    if unread:
+        read += '; could not read %s' % ', '.join(unread[:3]) + (' ...' if len(unread) > 3 else '')
+    if not bad:
+        return 'nothing found. ' + read
+    first = [p for p, (k, _, refs) in bad.items() if not [i for i in _sources(k) + refs if i.path in bad and i.path != p]]
+    lines.append('%d OPs hold values that are not finite. %s' % (len(bad), read))
+    if first:
+        lines.append('they start at (nothing that feeds these holds one):')
+        lines += _clip(['%s %s  %s' % (p, bad[p][0].OPType, bad[p][1]) for p in first], limit)
+    else:
+        lines.append('every one of them is fed by another, so a loop keeps the values: reset it after its source is mended')
+    rest = [p for p in bad if p not in first]
+    if rest:
+        lines.append('and reach:' if first else 'in the loop and after it:')
+        lines += _clip(['%s %s  %s' % (p, bad[p][0].OPType, bad[p][1]) for p in rest], limit)
+    return '\n'.join(lines)
 
 
 _LIMITED = re.compile(r'resolution limited', re.I)
@@ -862,32 +987,35 @@ _COMPARE_HOLD = 3     # frames compare holds a change that has not shown yet
 _STATEFUL = ('feedbackTOP', 'cacheTOP', 'timemachineTOP', 'moviefileinTOP', 'videodeviceinTOP')
 
 
+def _sources(x):
+    """What an OP is made from: its wired inputs, the OPs of its own kind it names in a parameter (a Select TOP),
+    and for an In operator the inputs of the COMP around it."""
+    found = [i for i in (getattr(x, 'inputs', []) or []) if i is not None]
+    try:
+        for p in x.pars():
+            if getattr(p, 'style', '') in ('TOP', 'CHOP'):
+                v = p.eval()
+                if v is not None and hasattr(v, 'path'):
+                    found.append(v)
+    except Exception:
+        pass
+    if getattr(x, 'OPType', '') in ('inTOP', 'inCHOP'):
+        up = _up(x)
+        found.extend(i for i in (getattr(up, 'inputs', []) or []) if i is not None)
+    return found
+
+
 def _upstream(o, limit=400):
     """The TOP and every TOP it is made from, sources first, so that cooking them in this order passes a change
     all the way down. Followed are the wired inputs, a COMP wired in (through the Out TOPs inside it), a TOP
     named in a parameter (a Select TOP), and for an In TOP the inputs of the COMP around it."""
     out, seen = [], set()
 
-    def sources(x):
-        found = [i for i in (getattr(x, 'inputs', []) or []) if i is not None]
-        try:
-            for p in x.pars():
-                if getattr(p, 'style', '') == 'TOP':
-                    v = p.eval()
-                    if v is not None and hasattr(v, 'path'):
-                        found.append(v)
-        except Exception:
-            pass
-        if getattr(x, 'OPType', '') == 'inTOP':
-            up = _up(x)
-            found.extend(i for i in (getattr(up, 'inputs', []) or []) if i is not None)
-        return found
-
     def walk(x):
         if x is None or x.path in seen or len(seen) >= limit:
             return
         seen.add(x.path)
-        for i in sources(x):
+        for i in _sources(x):
             fam = getattr(i, 'family', '')
             if fam == 'TOP':
                 walk(i)
@@ -1175,17 +1303,18 @@ def c_info(frames=30):
     ])
 
 
-def c_cook(path='/', n=20, frames=60, type=None, sort='cpu'):
-    """Heaviest cook times first. Measures the raw frame time, then totals over frames frames."""
-    o = _o(path)
-    t = yield from _frame_times(20)
-    ops = [k for k in o.findChildren() if _match(k.OPType, type)]
-    acc = {}
+def _cook_times(ops, frames):
+    """Add up what each OP cost over some frames: {path: [op, cooks, cpu ms, gpu ms]}. An OP keeps the times of
+    its last cook for as long as it does not cook again, so those not cooking now are left out."""
+    acc, last = {}, {}
     for _ in range(frames):
         f = absTime.frame
         for k in ops:
             try:
-                if k.cookAbsFrame < f - 1:
+                at = k.cookAbsFrame
+                was = last.get(k.id)
+                last[k.id] = at
+                if at < f - 1 if was is None else at == was:        # one cook is counted once
                     continue
                 a = acc.get(k.path)
                 if a is None:
@@ -1196,6 +1325,28 @@ def c_cook(path='/', n=20, frames=60, type=None, sort='cpu'):
             except Exception:
                 pass
         yield
+    return acc
+
+
+def c_fps(path='/', n=3, frames=30):
+    """The frame rate, what all cooking costs together, and the heaviest OPs, in three lines."""
+    o = _o(path)
+    t = yield from _frame_times(frames)
+    acc = yield from _cook_times(o.findChildren(), frames)
+    lines = [_frame_line(*t, frames)]
+    for label, col in (('gpu', 3), ('cpu', 2)):
+        top = [a for a in sorted(acc.values(), key=lambda a: -a[col])[:n] if a[col] > 0]
+        lines.append('%s %.2f ms/frame%s' % (label, sum(a[col] for a in acc.values()) / frames,
+                                             ': ' + '  '.join('%s %.2f' % (a[0].path, a[col] / frames) for a in top) if top else ''))
+    return '\n'.join(lines)
+
+
+def c_cook(path='/', n=20, frames=60, type=None, sort='cpu'):
+    """Heaviest cook times first. Measures the raw frame time, then totals over frames frames."""
+    o = _o(path)
+    t = yield from _frame_times(20)
+    ops = [k for k in o.findChildren() if _match(k.OPType, type)]
+    acc = yield from _cook_times(ops, frames)
     fam = {}
     tree = {}
     base = o.path.rstrip('/')
@@ -1212,8 +1363,8 @@ def c_cook(path='/', n=20, frames=60, type=None, sort='cpu'):
     total = sum(fam.values())
     lines = [
         _frame_line(*t, 20),
-        'cooking %d of %d ops under %s, cpu %.2f ms/frame: %s' % (
-            len(acc), len(ops), o.path, total,
+        'cooking %d of %d ops under %s, gpu %.2f ms/frame, cpu %.2f ms/frame: %s' % (
+            len(acc), len(ops), o.path, sum(a[3] for a in acc.values()) / frames, total,
             ' '.join('%s %.2f' % kv for kv in sorted(fam.items(), key=lambda kv: -kv[1]))),
         'cpu ms/frame | gpu ms/frame | cooks/%d | path type' % frames,
     ]
@@ -1649,7 +1800,7 @@ def c_build(parent, spec):
             src = made.get(a) or _o(p.path.rstrip('/') + '/' + a)
             dst = made.get(b) or _o(p.path.rstrip('/') + '/' + b)
             if index >= len(dst.inputConnectors):
-                raise Refused('line %d: %s has %d inputs' % (n, dst.path, len(dst.inputConnectors)))
+                raise Refused('line %d: %s' % (n, _no_input(dst, index)))
             if b not in made:
                 con = dst.inputConnectors[index]
                 try:
@@ -2764,12 +2915,19 @@ def c_copy(src, parent, name=None):
     return '%s %s' % (o.path, o.OPType)
 
 
+def _no_input(o, index):
+    n = len(o.inputConnectors)
+    return '%s has %d input%s, so there is no [%s]%s' % (
+        o.path, n, '' if n == 1 else 's', index,
+        '. For more than three, use a GLSL Multi TOP (glslmultiTOP)' if o.OPType == 'glslTOP' else '')
+
+
 @_undoable
 def c_wire(src, dst, index=0, out=0):
     """Wire an output of src to an input of dst."""
     a, b = _o(src), _o(dst)
     if index >= len(b.inputConnectors):
-        raise Refused('%s has %d inputs' % (b.path, len(b.inputConnectors)))
+        raise Refused(_no_input(b, index))
     b.inputConnectors[index].connect(a.outputConnectors[out])
     return '%s -> %s[%d]' % (a.path, b.path, index) + _trouble([b])
 
@@ -3022,7 +3180,7 @@ def _start(name):
             _pending.append((rid, t0, buf, result))
         else:
             _reply(rid, t0, buf, result=result)
-    except Refused as e:
+    except (Refused, ScriptFailed) as e:
         _reply(rid, t0, buf, error=str(e))
     except Exception:
         _reply(rid, t0, buf, error=traceback.format_exc(limit=4))
@@ -3060,18 +3218,46 @@ def _arrange_made(before):
     return '\n'.join(out)
 
 
+class ScriptFailed(Exception):
+    """A py script raised. Holds the traceback from the script's own first line on."""
+
+
+def _script_trace(src, name):
+    """The traceback of the exception being handled, without the bridge's own frames and with the text of the
+    script's lines, which Python cannot show by itself because the script is not a file it can read."""
+    kind, e, tb = sys.exc_info()
+    if isinstance(e, SyntaxError):
+        return ''.join(traceback.format_exception_only(kind, e))
+    while tb is not None and tb.tb_frame.f_code.co_filename != name:
+        tb = tb.tb_next
+    lines = src.splitlines()
+    linecache.cache[name] = (len(src), None, [ln + '\n' for ln in lines], name)
+    try:
+        text = ''.join(traceback.format_exception(kind, e, tb or sys.exc_info()[2], limit=8))
+    finally:
+        linecache.cache.pop(name, None)
+    at = lines[tb.tb_lineno - 1] if tb is not None and 0 < tb.tb_lineno <= len(lines) else ''
+    if isinstance(e, IndexError) and 'inputConnectors' in at:
+        text += ('note  the OP has fewer inputs than that. A GLSL TOP has three; a GLSL Multi TOP (glslmultiTOP) '
+                 'takes more\n')
+    return text
+
+
 def _run_script(src, name, ns, arrange=True):
     """Run a script as one undo step. If it raises part-way, what it had already changed is undone,
     so a failed script leaves the project as it was. Only steps this script added to the undo history are
     undone: some operations close the undo block early, and then a plain undo would take back earlier work.
     arrange=False, or arrange = False set by the script, leaves the OPs it made where it put them."""
+    # The step gets a name of its own, to be found by. The length of the history does not tell: in a
+    # long session it stopped growing (at 50 steps) while new steps still came in at the front.
+    step = 'touchdesigner-bridge py %s' % os.path.splitext(name)[0]
     try:
         undo = ui.undo
-        before = len(undo.undoStack)
+        undo.undoStack
     except (NameError, AttributeError):
         undo = None
     if undo is not None:
-        undo.startBlock('touchdesigner-bridge py')
+        undo.startBlock(step)
     # Only a script that may make OPs pays for listing the project before and after.
     makes = re.search(r'\.(create|copy|copyOPs)\s*\(', src)
     ids = set(o.id for o in op('/').findChildren()) if makes else None
@@ -3091,14 +3277,17 @@ def _run_script(src, name, ns, arrange=True):
                     undo.endBlock()
                 except Exception:
                     pass
-                added = len(undo.undoStack) - before
-                for _ in range(max(added, 0)):
+                stack = list(undo.undoStack)        # newest first
+                added = stack.index(step) + 1 if step in stack else 0
+                for _ in range(added):
                     undo.undo()
-                print('script failed: its changes were undone' if added > 0 else
-                      'script failed: nothing it did was recorded for undo, so check what it left behind')
+                print('script failed: its changes to OPs and parameters were undone. Files, Python state and what '
+                      'callbacks did are not covered' if added else
+                      'script failed: it had changed nothing that TD can undo. Files, Python state and what callbacks did '
+                      'are not covered')
             except Exception:
                 print('script failed, and its changes could NOT be undone: check the project')
-        raise
+        raise ScriptFailed(_script_trace(src, name))
     if undo is not None:
         try:
             undo.endBlock()

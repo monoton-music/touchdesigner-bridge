@@ -73,6 +73,8 @@ Choosing the TD:
 ```bash
 python3 td.py info                           # build, license and what it limits, measured fps, skipped frames
 python3 td.py err                            # errors and warnings; identical messages are grouped with a count
+python3 td.py nan /project1                  # NaN and infinite values in channels, parameters and float TOPs, and where they start
+python3 td.py fps                            # frame rate, total GPU and CPU time, and the heaviest OPs, in three lines
 python3 td.py cook /project1 --n 20          # heaviest cook times first, and totals per COMP
 python3 td.py mem /project1                  # largest memory use first
 python3 td.py find / --expr 'absTime'        # OPs with an expression that contains absTime
@@ -140,6 +142,7 @@ What to know before use, such as the workflow, how TD behaves and examples of `b
 - `new`, `build`, `set` and `wire` cook what they touched and return its errors. TD finds no error in an OP that has not cooked, so `err` alone would call a freshly built network clean.
 - `set` refuses a value TD will not take, or an expression that fails, and puts the parameter back.
 - `build` is all or nothing. When one line fails, every OP it made is removed.
+- A `py` script that raises is undone, and the reply shows the lines of the script that failed. Files, Python state and what callbacks did are not covered.
 - OPs made by `new` and `build` have their viewer on. Viewers cost cook time; turn them off with `td.py flag '/project1/*' viewer=0`.
 
 ## Where new OPs go

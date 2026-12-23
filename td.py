@@ -30,6 +30,7 @@ Inspect
   td.py record PATH [--seconds 3] [--file F] [--codec h264]   Record a TOP to a movie file, to watch the motion as it plays
   td.py trace PATH PAR ... [frames=120]    Follow parameters over time: range, speed, jolts, reversals per second, and their shape
   td.py cook [PATH] [--n 20] [--frames 60] [--type '*TOP'] [--sort gpu]   Heaviest cook times first
+  td.py fps [PATH] [--n 3]             Frame rate, total GPU and CPU time per frame, and the heaviest OPs of each, in three lines
   td.py mem [PATH] [--n 20] [--sort cpu]                     Largest memory use first
   td.py ls [PATH] [--depth 1] [--type PAT] [--name PAT] [--pos]   List children; --pos adds where each sits in the network
   td.py find [PATH] [--name PAT] [--type PAT] [--text STR] [--expr STR]
@@ -37,7 +38,9 @@ Inspect
   td.py flow COMP                      All wiring inside a COMP as a -> b
   td.py par PATH [PATTERN] [--all]     Parameter values (non-default only)
   td.py parinfo PATH [PATTERN]         Parameter definitions (label, type, menu values, range)
-  td.py err [PATH]                     Errors and warnings
+  td.py err [PATH]                     Errors and warnings, and CHOP channels that hold NaN or Infinity
+  td.py nan [PATH] [--all]             Values that are not finite and the OPs they start at: CHOP channels, driven parameters, float TOPs.
+                                       Reads what is cooking under a COMP (--all: every OP), or one OP and all it is made from
   td.py text PATH [--grep STR] [--start N]   DAT contents
   td.py chop PATH [PATTERN]            Current CHOP values
   td.py geo PATH [--attr 'A B']        Point counts, bounds and attribute names of a SOP or POP; --attr prints ranges and first values

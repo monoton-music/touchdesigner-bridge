@@ -143,6 +143,82 @@ class BridgeTest(unittest.TestCase):
             g.inputConnectors[i].connect(s.outputConnectors[0])
         self.assertIn('look has 4 inputs, but a GLSL TOP reads only three', self.ok('err', '/project1'))
 
+    def test_err_names_channels_that_are_not_finite(self):
+        s = self.w.globals['op']('/project1/script1')
+        s._chans = [fake_td.Chan('ok', [1.0]), fake_td.Chan('hit', [0.0, float('inf')])]
+        self.ok('info', frames=2)       # so that it has cooked just now
+        self.assertIn('script1: channels are not finite (NaN or infinite): hit.', self.ok('err', '/project1'))
+
+    def test_nan_finds_where_values_start(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('numpy is not installed')
+        op = self.w.globals['op']
+        noise, null = op('/project1/noise1'), op('/project1/null1')
+        good = np.zeros((4, 4, 4), dtype='float32')
+        broken = good.copy()
+        broken[0, 0, 1] = np.nan
+        for k, a in ((noise, good), (null, good)):
+            k.pixelFormat = '32-bit float (RGBA)'
+            k.numpyArray = lambda a=a: a
+        self.ok('info', frames=2)
+        out = self.ok('nan', '/project1')
+        self.assertTrue(out.startswith('nothing found. read 1 float TOPs, 1 CHOPs'), out)
+        self.assertIn('not cooking were left out', out)
+        op('/project1/fx/glsl1').pixelFormat = '8-bit fixed (RGBA)'
+        self.assertIn('read 2 float TOPs', self.ok('nan', '/project1', all=True))
+        # null1 takes what noise1 makes
+        noise.numpyArray = null.numpyArray = lambda: broken
+        rows = self.ok('nan', '/project1/null1').splitlines()
+        self.assertTrue(rows[2].startswith('/project1/noise1 noiseTOP  1 of 16 pixels'), rows)
+        self.assertEqual(rows[3], 'and reach:')
+        self.assertTrue(rows[4].startswith('/project1/null1'), rows)
+        # a value read through an expression is followed to the channel it comes from; one bad expression
+        # beside it does not end the search
+        noise.numpyArray = null.numpyArray = lambda: good
+        chop = op('/project1/script1')
+        chop._chans = [fake_td.Chan('hit', [float('inf')])]
+        null.addPar('ty', float('inf'), default=0, expr="op('/project1/script1')['hit']")
+        rows = self.ok('nan', '/project1/null1').splitlines()
+        self.assertTrue(rows[2].startswith('/project1/script1 '), rows)
+        self.assertTrue(rows[4].startswith("/project1/null1 nullTOP  parameters are not finite: ty = op("), rows)
+        del null._pars['ty']
+        noise.numpyArray = lambda: None     # nothing came back: said, not taken for clean
+        self.assertIn('could not read /project1/noise1', self.ok('nan', '/project1/null1'))
+        noise.numpyArray = null.numpyArray = lambda: broken
+        # an 8-bit format cannot hold such a value, so it is not read back
+        noise.pixelFormat = null.pixelFormat = '8-bit fixed (RGBA)'
+        self.assertIn('nothing found. read 0 float TOPs', self.ok('nan', '/project1/null1'))
+        # fed by one another: no start, but a loop
+        noise.pixelFormat = null.pixelFormat = '16-bit float (RGBA)'
+        noise.inputs = [null]
+        self.assertIn('a loop keeps the values', self.ok('nan', '/project1/null1'))
+        noise.inputs = []
+
+    def test_fps_is_three_lines(self):
+        rows = self.ok('fps', '/', frames=5).splitlines()
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(rows[0].startswith('target 60 fps'))
+        self.assertTrue(rows[1].startswith('gpu '), rows)
+        if hasattr(self.w.globals['op']('/project1/noise1'), 'gpuCookTime'):
+            self.assertEqual(rows[1], 'gpu 2.00 ms/frame: /project1/noise1 2.00')
+        self.assertTrue(rows[2].startswith('cpu 8.50 ms/frame: /project1/script1 8.00'), rows)
+        self.assertNotIn('null1', '\n'.join(rows))
+
+    def test_a_cook_is_counted_once(self):
+        o = types.SimpleNamespace(id=1, path='/x', cookAbsFrame=self.w.absTime.frame, cpuCookTime=5.0, gpuCookTime=0.0)
+        self.ns['absTime'] = types.SimpleNamespace(frame=o.cookAbsFrame)
+        gen = self.ns['_cook_times']([o], 4)
+        acc = None
+        try:
+            while True:
+                next(gen)
+                self.ns['absTime'].frame += 1
+        except StopIteration as e:
+            acc = e.value
+        self.assertEqual(acc['/x'][1:3], [1, 5.0])
+
     def test_err_groups_repeated_messages(self):
         p = self.w.globals['op']('/project1')
         for i in range(3):
@@ -1395,12 +1471,53 @@ class BridgeTest(unittest.TestCase):
         finally:
             self.w.globals['ui'].undo.startBlock = real
 
+    def test_failed_script_is_undone_when_the_history_is_full(self):
+        # In a long session the history stops growing: its length is the same before and after the script.
+        stack = self.w.undo_stack
+        stack[:] = ['earlier %d' % i for i in range(50)]
+        undo = self.w.globals['ui'].undo
+        real = undo.startBlock
+        undo.startBlock = lambda name: (stack.insert(0, name), stack.pop())
+        try:
+            before = self.w.undone
+            out = td.send(self.qdir(), '.py', 'result = 1/0', 5)
+            self.assertIn('its changes to OPs and parameters were undone', out['stdout'])
+            self.assertEqual(self.w.undone, before + 1)
+            self.assertEqual(stack[0], 'earlier 0')
+            # A step TD recorded after the script's own block closed early is taken back with it.
+            undo.startBlock = lambda name: (stack.insert(0, name), stack.insert(0, 'Create annotate'))
+            td.send(self.qdir(), '.py', 'result = 1/0', 5)
+            self.assertEqual(self.w.undone, before + 3)
+            self.assertEqual(stack[0], 'earlier 0')
+        finally:
+            undo.startBlock = real
+
+    def test_failed_script_shows_its_own_lines(self):
+        out = td.send(self.qdir(), '.py', 'def f(d):\n    return d["a"]\n\nf({})', 5)
+        self.assertIn('return d["a"]', out['error'])
+        self.assertIn('line 4', out['error'])
+        self.assertIn("KeyError: 'a'", out['error'])
+        self.assertNotIn('touchdesigner_bridge.py', out['error'])
+        self.assertIn('SyntaxError', td.send(self.qdir(), '.py', 'a = = 1', 5)['error'])
+        out = td.send(self.qdir(), '.py', 'op("/project1/noise1").inputConnectors[7]', 5)
+        self.assertIn('glslmultiTOP', out['error'])
+
+    def test_wire_past_the_last_input_says_what_to_use(self):
+        p = self.w.globals['op']('/project1')
+        g = fake_td.OP('look', 'glslTOP', 'TOP', p)
+        g.inputConnectors = [fake_td.Connector(g) for _ in range(3)]
+        said = self.cmd('wire', '/project1/noise1', '/project1/look', index=3)['error']
+        self.assertIn('has 3 inputs, so there is no [3]', said)
+        self.assertIn('glslmultiTOP', said)
+        self.assertNotIn('glslmultiTOP', self.cmd('wire', '/project1/noise1', '/project1/null1', index=9)['error'])
+        self.assertIn('there is no [3]', self.cmd('build', '/project1', spec='noise1 -> look[3]')['error'])
+
     def test_failed_script_is_undone(self):
         before = self.w.undone
         out = td.send(self.qdir(), '.py', 'x = 1\nresult = 1/0', 5)
         self.assertFalse(out['ok'])
         self.assertEqual(self.w.undone, before + 1)
-        self.assertIn('its changes were undone', out.get('stdout', '') + out.get('error', ''))
+        self.assertIn('its changes to OPs and parameters were undone', out.get('stdout', '') + out.get('error', ''))
         out = td.send(self.qdir(), '.py', 'result = 2', 5)
         self.assertEqual(self.w.undone, before + 1)
 

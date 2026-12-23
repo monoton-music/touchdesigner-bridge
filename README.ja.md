@@ -73,6 +73,8 @@ exec(open(r'C:\path\to\touchdesigner-bridge\touchdesigner_bridge.py', encoding='
 ```bash
 python3 td.py info                           # ビルド、ライセンスとその制限、実測の fps、スキップされたフレーム数を表示します
 python3 td.py err                            # エラーと警告を表示します。同じ内容は 1 行にまとめて件数を表示します
+python3 td.py nan /project1                  # チャンネル、パラメータ、float 形式の TOP にある NaN と無限大を探し、発生元の OP を表示します
+python3 td.py fps                            # fps、GPU と CPU の合計時間、負荷の大きい OP を 3 行で表示します
 python3 td.py cook /project1 --n 20          # OP を cook 時間の長い順に表示し、COMP ごとの合計も表示します
 python3 td.py mem /project1                  # OP をメモリ使用量の多い順に表示します
 python3 td.py find / --expr 'absTime'        # 式に absTime を含む OP を検索します
@@ -140,6 +142,7 @@ python3 td.py py 'result = [c.name for c in root.children]'   # 任意の Python
 - `new`、`build`、`set`、`wire` は、操作した OP を cook し、発生したエラーを出力に含めます。TD は cook していない OP のエラーを検出しないので、作成した直後に `err` だけを実行してもエラーは表示されません。
 - `set` は、TD が受け付けない値や評価に失敗する式を拒否し、パラメータを元に戻します。
 - `build` は 1 行でも失敗すると、途中で作成した OP を全て削除します。
+- `py` のスクリプトが例外で止まった場合は、OP とパラメータへの変更を取り消し、失敗したスクリプトの行を表示します。ファイル、Python の状態、コールバックが行った変更は取り消しの対象外です。
 - `new` と `build` で作成した OP はビューアーが有効になります。ビューアーは cook 時間を消費するので、負荷が高い場合は `td.py flag '/project1/*' viewer=0` で無効にします。
 
 ## OP の配置
