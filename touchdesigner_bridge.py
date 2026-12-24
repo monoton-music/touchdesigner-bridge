@@ -1214,11 +1214,12 @@ def c_record(path, seconds=3, file=None, codec=None, audio=None):
     return (yield from _record(o, file, codec, audio, lambda t: t >= seconds))
 
 
-def _record(o, file, codec, audio, finished):
+def _record(o, file, codec, audio, finished, prepare=None):
     """Record a TOP until finished(seconds since the start) is true. It is asked once a frame, the first time with 0
-    just before the recording starts, so that what it does at 0 is in the first picture."""
+    just before the recording starts, so that what it does at 0 is in the first picture. prepare is
+    a generator to go through right before that."""
     sound = _need(_o(audio), 'CHOP') if audio else None
-    fell = None
+    fell, trials = None, []
     m = _up(o).create('moviefileoutTOP', 'bridge_record')
     try:
         try:
@@ -1233,23 +1234,38 @@ def _record(o, file, codec, audio, finished):
             raise Refused('no such codec: %s. codecs: %s' % (codec, ' '.join(codecs)))
         ext = '.mp4' if codec in ('h264', 'h265', 'mpeg4', 'av1') else '.gif' if codec == 'gif' else '.webm' if codec in ('vp8', 'vp9') else '.mov'
         file = file or os.path.join(_img, o.path.strip('/').replace('/', '_') + ext)
-        if os.path.exists(file):
-            os.remove(file)
         m.inputConnectors[0].connect(o.outputConnectors[0])
 
-        finished(0.0)
-        sounds = [{'.mov': 'pcm16', '.webm': 'opus'}.get(os.path.splitext(file)[1].lower(), 'aac')]
-        while True:
+        # A trial of a few frames in a file of its own comes first. It finds a codec that this license or build cannot
+        # write, and it has the encoder and the sound running: a movie started without it can miss its first pictures
+        # while the encoder loads, or hold the first one for as long as the sound had not cooked.
+        def begin(name):
             m.par.videocodec.val = codec
             m.par.file.mode = ParMode.CONSTANT
-            m.par.file.val = file
+            m.par.file.val = name
             if sound is not None:
                 m.par.audiochop.val = sound.path
                 m.par.audiocodec.val = sounds[-1]
-            t0, f0, s0 = time.perf_counter(), absTime.frame, absTime.seconds
             m.par.record.val = True
-            yield
+
+        sounds = [{'.mov': 'pcm16', '.webm': 'opus'}.get(os.path.splitext(file)[1].lower(), 'aac')]
+        while True:
+            trial = '%s.trial%s' % os.path.splitext(file)
+            while os.path.exists(trial) and trial not in trials:      # somebody's file: it is deleted afterwards
+                trial = '%s_%s' % os.path.splitext(trial)
+            trials[:] = [trial]
+            begin(trial)
+            for _ in range(5):
+                yield
             problem = m.errors()
+            m.par.record.val = False
+            yield
+            try:
+                if os.path.exists(trial):
+                    os.remove(trial)
+                trials[:] = []              # gone: from here on a file of this name is somebody's
+            except OSError:
+                pass                        # not closed yet: once more at the end
             if not problem:
                 break
             if sound is not None and sounds == ['aac'] and 'AAC' in problem:
@@ -1267,9 +1283,21 @@ def _record(o, file, codec, audio, finished):
                     sounds = ['pcm16']
             else:
                 raise Refused('cannot record %s: %s' % (o.path, problem.strip().splitlines()[-1]))
-            m.par.record.val = False
-            yield
-        while not finished(absTime.seconds - s0):
+        if prepare is not None:
+            yield from prepare
+            sound = _need(_o(audio), 'CHOP') if audio else None     # it may have been made anew
+        if os.path.exists(file):
+            os.remove(file)             # not sooner: what fails before this leaves the last movie
+        if sound is not None:
+            sound.cook(force=True)      # up to this frame, so that the movie does not start with what came before
+        finished(0.0)
+        t0, f0, s0 = time.perf_counter(), absTime.frame, absTime.seconds
+        begin(file)
+        yield
+        problem = m.errors()
+        if problem:
+            raise Refused('cannot record %s: %s' % (o.path, problem.strip().splitlines()[-1]))
+        while not finished(absTime.seconds - s0 + 1e-6):     # a frame that is due may read a hair early
             yield
         span, frames = time.perf_counter() - t0, absTime.frame - f0
         m.par.record.val = False
@@ -1277,6 +1305,11 @@ def _record(o, file, codec, audio, finished):
         yield
     finally:
         m.destroy()
+        for trial in trials:
+            try:
+                os.remove(trial)
+            except OSError:
+                pass
     if not os.path.exists(file):
         raise Refused('recorded, but no file was written: %s' % file)
     return '%s %dx%d  %s s, %d frames (%s fps), %s%s, %s MB: %s%s' % (
@@ -1431,7 +1464,7 @@ def c_perform(path=None, text='', file=None, codec=None, audio=None):
     for p in kept:
         before.setdefault((p.owner.path, p.name), (p, p.mode, p.val, p.expr, p.bindExpr))
     todo, after = [s for s in steps if s[0] < end], [s for s in steps if s[0] >= end]
-    ramps, done = [], [0]
+    ramps, done, began = [], [0], []
 
     def play(now):
         turn_all(now)       # first, so that a line at the moment a ramp ends finds it finished
@@ -1467,26 +1500,30 @@ def c_perform(path=None, text='', file=None, codec=None, audio=None):
             raise Refused('line %d: %s: %s. The score stopped there' % (n, e.__class__.__name__, e))
 
     lost = []
-    try:
+    def prepare():
+        began.append(True)
         if steps[0][0] < 0:
             s0 = absTime.seconds - steps[0][0]
-            while absTime.seconds < s0:
+            while absTime.seconds < s0 - 1e-6:
                 play(min(absTime.seconds - s0 + 1e-6, -1e-9))       # the sum may land a hair before the line's time
                 yield
             # What was to happen between the last frame and 0.
             if (todo and todo[0][0] < 0) or any(r[1] < 0 for r in ramps):
                 play(-1e-9)
                 yield
+
+    try:
         if o is not None:
-            said = yield from _record(o, file, codec, audio, play)
+            said = yield from _record(o, file, codec, audio, play, prepare())
         else:
+            yield from prepare()
             s0 = absTime.seconds
-            while not play(absTime.seconds - s0):
+            while not play(absTime.seconds - s0 + 1e-6):
                 yield
             said = 'played, not recorded'
     finally:
         # No yield in here: this also runs when the bridge is reloaded while the score plays.
-        for at, n, run_it, until in after:
+        for at, n, run_it, until in after if began else []:       # nothing to clean up after a codec it cannot write
             try:
                 attempt(n, run_it)
                 done[0] += 1

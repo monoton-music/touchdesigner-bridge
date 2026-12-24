@@ -191,7 +191,8 @@ keep /project1                          # 下で指定していないカスタ�
 - このフォルダは TD を終了しても残ります。終了してから 10 分以上経ったフォルダは、次にいずれかの TD がブリッジを読み込んだときに削除されます。残したい画像は `--file` で保存先を指定してください。
 - macOS で `shot` と `panel` を使用するには、ターミナルに画面収録の権限が必要です。Windows では TD が自身のウィンドウをキャプチャするので、SSH や WSL からも実行できます。
 - `record` は、Non-Commercial ライセンスなど H.264 を使えない環境では、ファイル名が .mp4 なら MPEG-4、.mov なら Motion JPEG で書き出し、その理由を出力します。
-- `--audio` を指定すると、.mp4 には AAC（AAC を書き出せないビルドでは MP3）、.mov には非圧縮の音声が入ります。macOS での測定では、.mov の音と画像のずれはコマ落ちがあっても 1 ms 以内で、MP3 を入れた .mp4 では音が約 25 ms 遅れました。
+- `--audio` を指定すると、.mp4 には AAC（AAC を書き出せないビルドでは MP3）、.mov には非圧縮の音声が入ります。測定では、.mov（macOS と Windows）と AAC を入れた .mp4（Windows）の音と画像のずれは 1 ms 以内で、MP3 を入れた .mp4（macOS）では音が約 25 ms 遅れました。
+- `record` と `perform` は、エンコーダーと音が動いている状態で録画を始めるために、先に数フレームを動画と同じフォルダの一時ファイルに書き出し、終わると削除します。H.264 では、エンコーダーが起動するまで 2 コマ目が止まって見えることがあります（Windows での測定で最大 12 フレーム）。動画の長さと、それ以降のタイミングは正しく保たれます。最初の瞬間が重要なときは `--codec mjpa` を指定してください。
 
 ## cook 時間の見方
 
@@ -223,7 +224,7 @@ Windows と macOS の TouchDesigner 2023 以降のビルドを対象にしてい
 
 動作を確認したのは次の環境です。
 
-- TouchDesigner 2025.32460、Windows 11（WSL2 から操作）
+- TouchDesigner 2025.32460、Windows 11（WSL2 と SSH から操作）
 - TouchDesigner 2025.33230、macOS
 - TouchDesigner 2023.12600、Windows 11（WSL2 から操作）。OP の配置、`shot`、`tests/live.py` は確認していません。
 

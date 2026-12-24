@@ -1476,11 +1476,11 @@ class BridgeTest(unittest.TestCase):
         self.ok('new', '/show', 'noiseTOP', 'pic')
         seen, real = [], self.ns['_record']
 
-        def watch(o, file, codec, audio, finished):
+        def watch(o, file, codec, audio, finished, prepare):
+            yield from prepare
             finished(0.0)
             seen.append(show.par.Gain.val)
             return 'seen'
-            yield
         self.ns['_record'] = watch
         try:
             self.ok('perform', '/show/pic', text='-0.01 set /show Speed=2\n0 set /show Gain=9\n1 end')
@@ -1516,6 +1516,8 @@ class BridgeTest(unittest.TestCase):
             out = self.cmd('perform', '/show/pic', audio=audio,
                            text='-1 call /show/keys press 1\n1 end\n1 call /show/keys press 2')
             self.assertIn(said, out['error'])
+        out = self.cmd('perform', '/show/pic', codec='nope', text='-1 call /show/keys press 1\n1 end\n1 call /show/keys press 2')
+        self.assertIn('no such codec', out['error'])
         self.assertEqual(log, [])
 
     def test_perform_puts_back_what_was_not_in_use(self):
@@ -1553,6 +1555,36 @@ class BridgeTest(unittest.TestCase):
             out = self.ok('record', '/pic', seconds=0.05, file=os.path.join(tmp, 'a.mov'), codec='mjpa', audio='/project1/script1')
             self.assertIn('(pcm16)', out)
         self.assertIn('not a CHOP', self.cmd('record', '/pic', seconds=0.05, audio='/project1/noise1')['error'])
+
+    def test_record_tries_the_encoder_before_it_starts(self):
+        show, log = self.score_world()
+        self.ok('new', '/show', 'noiseTOP', 'pic')
+        op, clock, at = self.w.globals['op'], self.ns['absTime'], []
+
+        def note(n):
+            movie = op('/show/bridge_record')
+            at.append((clock.frame, bool(movie.par.record.val), os.path.basename(movie.par.file.val)))
+        op('/show/keys').module.note = note
+        with tempfile.TemporaryDirectory() as tmp:
+            self.ok('perform', '/show/pic', file=os.path.join(tmp, 'a.mov'), codec='mjpa', audio='/project1/script1',
+                    text='-0.05 call /show/keys note 0\n0 call /show/keys note 1\n0.05 call /show/keys note 2\n0.1 end')
+            self.assertEqual(os.listdir(tmp), ['a.mov'])            # the trial is gone
+            with open(os.path.join(tmp, 'a.mov'), 'w') as fp:
+                fp.write('last take')
+            out = self.cmd('perform', '/show/pic', file=os.path.join(tmp, 'a.mov'), codec='mjpa',
+                           text='-0.05 call /show/keys bad\n0.1 end')
+            self.assertIn('boom', out['error'])
+            with open(os.path.join(tmp, 'a.mov')) as fp:            # what fails before the recording leaves the last one
+                self.assertEqual(fp.read(), 'last take')
+            mine = os.path.join(tmp, 'b.trial.mov')                 # a file that was there is not the trial
+            with open(mine, 'w') as fp:
+                fp.write('mine')
+            self.ok('record', '/show/pic', seconds=0.05, codec='mjpa', file=os.path.join(tmp, 'b.mov'))
+            with open(mine) as fp:
+                self.assertEqual(fp.read(), 'mine')
+            self.assertEqual(sorted(os.listdir(tmp)), ['a.mov', 'b.mov', 'b.trial.mov'])
+        self.assertEqual([k[1:] for k in at], [(False, 'a.trial.mov')] * 2 + [(True, 'a.mov')])
+        self.assertEqual([at[1][0] - at[0][0], at[2][0] - at[1][0]], [3, 3])                   # nothing between the line at 0 and the recording
 
     def test_nan_reads_points(self):
         p = self.w.globals['op']('/project1')
@@ -1908,7 +1940,8 @@ class ClientTest(unittest.TestCase):
     def test_loader_looks_from_the_project_folder_first(self):
         bridge = os.path.join(ROOT, 'touchdesigner_bridge.py')
         # In the same git checkout as the bridge, the path from the project's folder is used by itself.
-        self.assertEqual(td.bridge_relative(os.path.join(ROOT, 'tests')), '../touchdesigner_bridge.py')
+        if os.path.exists(os.path.join(ROOT, '.git')):      # not in a copy without its history
+            self.assertEqual(td.bridge_relative(os.path.join(ROOT, 'tests')), '../touchdesigner_bridge.py')
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIsNone(td.bridge_relative(tmp))
             rel = td.bridge_relative(tmp, force=True)
@@ -1929,7 +1962,7 @@ class ClientTest(unittest.TestCase):
     def test_loader_survives_a_quote_in_the_path(self):
         text = td.loader_text("it's/touchdesigner_bridge.py")
         compile(text, 'loader', 'exec')
-        self.assertEqual(td.loader_paths(text, '/proj')[0], ("it's/touchdesigner_bridge.py", "/proj/it's/touchdesigner_bridge.py"))
+        self.assertEqual(td.loader_paths(text, '/proj')[0], ("it's/touchdesigner_bridge.py", os.path.normpath("/proj/it's/touchdesigner_bridge.py")))
 
     def test_relative_path_is_not_written_across_drives_on_wsl(self):
         was = td.IS_WSL

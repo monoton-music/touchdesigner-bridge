@@ -191,7 +191,8 @@ keep /project1                          # put back all its custom parameters at 
 - That folder stays after TD closes. Once its TD has been gone for ten minutes, it is removed the next time any TD loads the bridge. Save what you want to keep with `--file`.
 - `shot` and `panel` on macOS need Screen Recording permission for the terminal. On Windows TD takes the picture itself, so they also work over SSH and from WSL.
 - Where H.264 is not available, as under a Non-Commercial license, `record` writes MPEG-4 into a file named .mp4 and Motion JPEG into a .mov, and says why.
-- With `--audio`, an .mp4 gets AAC, or MP3 where the build cannot write AAC, and a .mov uncompressed sound. In a test on macOS the sound of a .mov was within 1 ms of the picture, also with dropped frames, and that of an .mp4 with MP3 about 25 ms late.
+- With `--audio`, an .mp4 gets AAC, or MP3 where the build cannot write AAC, and a .mov uncompressed sound. In tests the sound of a .mov (macOS and Windows) and of an .mp4 with AAC (Windows) was within 1 ms of the picture, and that of an .mp4 with MP3 (macOS) about 25 ms late.
+- `record` and `perform` first write a few frames to a trial file next to the movie and delete it, so that the encoder and the sound are running when the movie starts. With H.264 the second picture may still be held while the encoder starts (up to 12 frames in tests on Windows); the length and all that follows are right. Where the first moment matters, use `--codec mjpa`.
 
 ## Reading cook
 
@@ -223,7 +224,7 @@ Builds from 2022 and earlier were not checked. The script on the TD side keeps t
 
 It was checked on these:
 
-- TouchDesigner 2025.32460, Windows 11 (from WSL2)
+- TouchDesigner 2025.32460, Windows 11 (from WSL2, and over SSH)
 - TouchDesigner 2025.33230, macOS
 - TouchDesigner 2023.12600, Windows 11 (from WSL2). OP placement, `shot` and `tests/live.py` were not checked on it.
 
